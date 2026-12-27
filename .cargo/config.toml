@@ -1,0 +1,8 @@
+# windows >= 0.59 links through raw-dylib. On this host the import libraries come from
+# `%USERPROFILE%\.cargo\bin\dlltool.exe` (llvm-dlltool, scripts/dlltool.ps1), whose short-import members GNU ld
+# (the toolchain's self-contained ld 2.44) links into a broken import table: every binary
+# crashed at load with 0xC0000005 in "unknown module". rust-lld, shipped with the pinned
+# toolchain, links them correctly. No external tool is involved.
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]

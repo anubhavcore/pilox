@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Sparse package ("package with external location") that gives target\release\pilox.exe package
+  identity, which Windows.UI.Notifications.Management.UserNotificationListener requires
+  (ARCHITECTURE §9.12, §10). Nothing here is registered automatically: see packaging\README.md.
+  Publisher must equal the subject of the certificate the owner signs the package with.
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap3 uap10 rescap">
+  <Identity Name="Pilox.Island" Publisher="CN=Pilox Local" Version="0.4.0.0" ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Pilox</DisplayName>
+    <PublisherDisplayName>Pilox (local build)</PublisherDisplayName>
+    <Logo>logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26340.0" />
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Applications>
+    <Application Id="Pilox" Executable="pilox.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements DisplayName="Pilox" Description="Pilox island overlay" BackgroundColor="transparent"
+        Square150x150Logo="logo.png" Square44x44Logo="logo.png" AppListEntry="none" />
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <uap3:Capability Name="userNotificationListener" />
+  </Capabilities>
+</Package>

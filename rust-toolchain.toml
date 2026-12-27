@@ -1,0 +1,7 @@
+# Host is x86_64-pc-windows-gnu; the channel field cannot carry a target tuple, so the host is
+# set with `rustup set default-host x86_64-pc-windows-gnu`.
+[toolchain]
+channel = "1.100.0"
+# llvm-tools: scripts/dlltool.ps1 makes the import library tool from it.
+components = ["clippy", "rustfmt", "llvm-tools"]
+profile = "minimal"

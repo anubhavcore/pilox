@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512">
+<!-- The logo under 64 px (tray, taskbar, lists): the same cat, larger and in plain cream. What a size has no pixels
+     for is left out: class "mid" is drawn from 24 px, class "fine" from 40 px (scripts/app_icon.py). -->
+<defs>
+  <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2B2468"/><stop offset=".52" stop-color="#7A4FA8"/><stop offset="1" stop-color="#F79BA8"/></linearGradient>
+  <linearGradient id="fur" gradientUnits="userSpaceOnUse" x1="0" y1="-160" x2="0" y2="110"><stop offset="0" stop-color="#FFFDF8"/><stop offset="1" stop-color="#FCE0CC"/></linearGradient>
+</defs>
+<rect id="tile" width="512" height="512" rx="112" fill="url(#sky)"/>
+<g transform="translate(256 288) scale(1.27)">
+  <g fill="url(#fur)"><path d="M-162 -30 C-170 -120 -162 -162 -140 -162 C-116 -162 -70 -124 -48 -92 Z"/><path d="M162 -30 C170 -120 162 -162 140 -162 C116 -162 70 -124 48 -92 Z"/><rect x="-176" y="-106" width="352" height="216" rx="108"/></g>
+  <g class="mid" fill="#F48FA2"><path d="M-141 -74 C-145 -114 -141 -134 -131 -135 C-119 -136 -96 -114 -84 -97 Z"/><path d="M141 -74 C145 -114 141 -134 131 -135 C119 -136 96 -114 84 -97 Z"/></g>
+  <g class="mid" fill="#FF9C9C" opacity=".55"><ellipse cx="-122" cy="50" rx="28" ry="17"/><ellipse cx="122" cy="50" rx="28" ry="17"/></g>
+  <circle cx="-76" cy="4" r="41" fill="#23131F"/><circle cx="76" cy="4" r="41" fill="#23131F"/>
+  <g class="mid" fill="#fff"><circle cx="-62" cy="-11" r="14"/><circle cx="90" cy="-11" r="14"/></g>
+  <path class="fine" d="M-24 52 Q-12 67 0 53 Q12 67 24 52" fill="none" stroke="#4A2F38" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

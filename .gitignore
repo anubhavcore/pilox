@@ -1,0 +1,5 @@
+/target
+# The Store's identity values (scripts/store.ps1)
+/packaging/store/identity.json
+# Windows Explorer folder metadata
+desktop.ini

@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="color-scheme" content="dark light"><meta name="theme-color" content="#0E1014"><title>Pilox</title>
+<script>
+// The page behind the PIN remembers the theme under this name; without one, the phone's own.
+(function(){var p='auto';try{p=localStorage.getItem('pilox.theme')||'auto'}catch(e){}
+var t=p==='auto'?(matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'):p;
+document.documentElement.dataset.theme=t;
+if(t==='light')document.querySelector('meta[name="theme-color"]').content='#F5F6F2'})();
+</script>
+<style>
+/* The colours of index.html. */
+:root{--bg:#0E1014;--on:#F0F0F7;--card:#181B21;--var:#A2A5B0;--outline:#565B66;--pri:#B8D46A;--on-pri:#161F00;--ring:#B8D46A;--err:#FF8A80}
+[data-theme="light"]{--bg:#F5F6F2;--on:#181A1F;--card:#FFFFFF;--var:#5A5D66;--outline:#8A8D86;--on-pri:#182008;--ring:#5E7A12;--err:#B91C1C}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;min-height:100vh;min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:var(--bg);color:var(--on);font:16px/22px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{width:100%;max-width:340px;text-align:center}
+svg{display:block;margin:0 auto 16px}
+h1{font-size:24px;line-height:30px;margin:0 0 8px;text-wrap:balance}
+p{color:var(--var);margin:0 0 24px}
+b{color:var(--on);font-weight:600;white-space:nowrap}
+input{width:100%;height:68px;font:600 34px/1 ui-monospace,"SF Mono","Roboto Mono",Consolas,monospace;letter-spacing:.3em;text-indent:.3em;text-align:center;padding:0 8px;border-radius:16px;border:1px solid var(--outline);background:var(--card);color:var(--on);outline:0}
+input:focus{border-color:var(--ring);box-shadow:0 0 0 1px var(--ring)}
+button{margin-top:12px;width:100%;height:52px;font:600 17px/22px system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;border:0;border-radius:999px;background:var(--pri);color:var(--on-pri);cursor:pointer}
+button:active{transform:scale(.98)}
+button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
+#m{min-height:44px;margin-top:16px;color:var(--err);text-wrap:balance}
+#m.wait{color:var(--on)}
+</style></head><body><main>
+<svg width="72" height="28" viewBox="0 0 72 28" aria-hidden="true"><rect width="72" height="28" rx="14" fill="#B8D46A"/><circle cx="56" cy="14" r="5" fill="#0E1014"/></svg>
+<h1>Pair with your PC</h1><p>Type the 6-digit PIN from<br><b>Pilox Settings &rsaquo; Remote</b></p>
+<input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" aria-label="PIN" aria-describedby="m" autofocus>
+<button id="b">Pair</button><div id="m" role="status"></div>
+<script>
+const p=document.getElementById('p'),m=document.getElementById('m');
+let busy=false;
+function say(t,wait){m.textContent=t;m.className=wait?'wait':''}
+async function go(){if(busy)return;const v=p.value.replace(/\D/g,'');if(v.length!==6){say('The PIN has six digits.');p.focus();return}
+// The answer to a right PIN comes from the person at the PC.
+busy=true;const w=setTimeout(()=>say('Now press Allow on your PC, at the top of its screen.',true),500);
+try{const r=await fetch('/pair',{method:'POST',body:v,headers:{'Content-Type':'text/plain'}});
+if(r.status===200){const j=await r.json();location.replace(j.url);return}
+clearTimeout(w);
+say(r.status===429?'Too many tries. Wait a minute, then use the new PIN.':
+r.status===403?'Pairing is closed. On your PC, open Settings › Remote again, then try once more.':
+r.status===409?'This phone was not allowed. Look at the top of your PC’s screen and try again.':
+'That is not the PIN. Look again on your PC.');
+if(r.status===401||r.status===429){p.value='';p.focus()}}
+catch(e){clearTimeout(w);say('Can’t reach your PC. Check that both are on the same Wi-Fi.')}
+busy=false}
+document.getElementById('b').onclick=go;p.onkeydown=e=>{if(e.key==='Enter')go()};p.oninput=()=>{say('')};
+// The QR code brings the PIN along, in the part of the address that is never sent.
+const h=location.hash.slice(1);if(/^\d{6}$/.test(h)){history.replaceState(null,'','/');p.value=h;go()}
+</script></main></body></html>
