@@ -279,6 +279,12 @@ function Start-Pilox([string[]]$PiloxArgs) {
     if ($all -notcontains '--data-dir') { $all += @('--data-dir', $script:TestDataDir) }
     if ($all -notcontains $script:TestFlag) { $all += $script:TestFlag }
     New-Item -ItemType Directory -Force $script:AppDir | Out-Null
+    if ($script:TestPhone) {
+        # The phone the script is (sealed.ps1), paired from the start.
+        $id, $key = $script:TestPhone -split ' '
+        New-Item -ItemType Directory -Force $script:TestDataDir | Out-Null
+        [IO.File]::WriteAllText((Join-Path $script:TestDataDir 'deck.key'), (@{ pin = '482913'; phones = @(@{ id = $id; key = $key; name = 'Test phone' }); rev = 1 } | ConvertTo-Json -Depth 4 -Compress))
+    }
     $p = Start-Process -FilePath $script:Exe -ArgumentList $all -PassThru
     $script:StartedPids += $p.Id
     $script:PiloxPid = $p.Id

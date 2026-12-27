@@ -681,37 +681,52 @@ removes an item. The scripted gate feeds the registered target a shell data obje
 **4. Wi-Fi files and PC Deck** (Phase 8)
 APIs: `std::net::TcpListener` bound to the chosen LAN adapter address (never `0.0.0.0`), random
 port; `tungstenite` for WebSocket; `qrcodegen` → composition surface; `SendInput`.
-Flow: user enables → server thread starts → QR encodes `http://<lan-ip>:<port>/#<PIN>`, the PIN page.
+Flow: user enables → server thread starts → QR encodes `http://<lan-ip>:<port>/pair#<PIN>`, the PIN page.
 Pairing (`deck/pairing.rs`): open for 5 minutes after the remote was turned on, its code was shown or a new
 code was made (403 otherwise, and no PIN is looked at). Five wrong PINs lock it for a minute and replace the
 PIN. The right one is not enough: the phone's thread waits up to 45 s while the island's card asks the owner,
-and only Allow gives the phone its address, `http://<lan-ip>:<port>/<128-bit token>/`; Deny replaces the PIN.
-All paired phones share the token; New code replaces it and unpairs them all. A request whose Host header is
-not the server's own address is refused (400), so no website can reach the remote under a name of its own.
+and only Allow gives the phone a random id and a 256-bit key of its own; Deny replaces the PIN. The phones are in
+deck.key (`store/deck_key.rs`, at most 16), listed in Settings › Remote › Phones, and each can be removed: its
+key is gone at once, its Remote socket is told `bye unpaired` and its other connections are cut off, while the
+others notice nothing. New code replaces the PIN alone. A request whose Host header is not the server's own
+address, or a connection whose Origin is not, is refused (400), so no website can reach the remote under a name
+of its own.
+**The sealed connection** (`deck/seal.rs`, `assets/remote/seal.js`). A page from plain HTTP cannot use TLS, nor the
+browser's `crypto.subtle`, so each WebSocket is encrypted inside, with standard parts in a standard order:
+* In the open: phone `[1, id (8), X25519 public key (32)]`, PC `[1, X25519 public key (32)]`, both keys fresh for this
+  connection. An id of zeros wants to pair.
+* Salt = SHA-256("pilox remote 1" + both messages). HKDF-SHA-256 over the phone's key (zeros to pair) and the
+  agreed X25519 secret gives one ChaCha20-Poly1305 key per direction (`" phone"`, `" pc"`). The nonce counts the
+  messages, so one that is changed, repeated, moved or left out does not open, and the connection ends.
+* Then one sealed message per WebSocket message: the text or bytes and one byte that says which. The phone's first
+  is its purpose, which proves its key; until then it is a stranger that gives way (`make_room`). The PC answers
+  `{code}`. A phone that is not paired is closed with 4401, the same for an unknown id and a wrong key.
+The PC uses Windows' own implementations (`platform/crypto.rs`; ChaCha20-Poly1305 needs Windows 11, and the remote does
+not start without it); the page has its own, checked by `scripts/seal.mjs` against the RFCs' examples and OpenSSL. A
+third one in the scripts (`scripts/sealed.ps1`) checks that both follow this text.
+What it gives: whoever records the network learns when and how much is sent, a phone's id, and nothing else, also
+when a key is found out later. What it cannot give: the page itself comes over plain HTTP, so somebody who can
+*change* the network's traffic (not only read it) could hand the phone another page while it loads. Settings says so.
 Public networks: a start there is refused, and a running remote whose network has become public turns off
 after a second look 5 s later (`net_move`).
-Routes: `GET /t/` serves the embedded mobile page; `POST /t/upload` streams multipart to
-`Downloads\Pilox`; `GET /t/file/<id>` streams a file the user explicitly shared; `GET /t/ws`
-upgrades. Trackpad frames are binary `[kind u8, dx i16, dy i16]`, coalesced per 8 ms into one
+Routes: plain HTTP serves the phone app's own files (`/`, `/pair`, `/seal.js`, manifest, service worker, icons), which
+hold no secret, and `/ws`; nothing else, and only GET. Everything a phone says or gets goes through sealed
+connections on `/ws` (below), each opened for one purpose (`seal::Open`): `remote` (messages, pictures), `pad`,
+`mirror`, `audio`, `upload` (one file, streamed to `Downloads\Pilox`), `file` (one file the user explicitly shared)
+and `pair`. Trackpad frames are binary `[kind u8, dx i16, dy i16]`, coalesced per 8 ms into one
 `SendInput`. Media and launcher commands reuse modules 1 and 14.
-Lifecycle: cold. Disable or 10 min without a client → listener closed, threads joined, token discarded.
-Limits: plain HTTP on the LAN (a self-signed certificate would break the phone-camera flow): whoever can read
-the network's traffic can read the token and control the PC, so the remote is for a home network, and Settings
-says so. The token is the only credential, compared in constant time; first run triggers the Windows Firewall
+Lifecycle: cold. Disable or 10 min without a client → listener closed, threads joined.
+Limits: no HTTPS on the LAN (a self-signed certificate would break the phone-camera flow and the browser's
+sockets); see above for what is sealed instead; first run triggers the Windows Firewall
 prompt; injected input cannot reach elevated windows.
 As built (Pilox Remote Phase 1, 2026-12-07), upgraded in place, same module, key, QR code,
 firewall rule and adapter logic:
 * Port: settings.json `deck.port` (default 47820, below the dynamic range) so the phone's
   home-screen app keeps its address; when it cannot be bound that start takes a port the OS
   picks (the QR code shows it) and the setting stays. Scripted runs keep an OS-picked port.
-* Routes behind the token: `/` Pilox Remote's shell, `/manifest.webmanifest`, `/sw.js`,
-  `/icon-192.png`, `/icon-512.png` (embedded, `no-cache` + an ETag hashed at compile time, 304
-  when current; nothing written to disk) and `/ws/remote`. The Phase 8 routes `/ws`,
-  `/ws/mirror`, `/ws/audio`, `/art`, `/upload` and `/file/*` are unchanged. Remote Phase 5A
-  (2026-12-15) removed the classic page (`/classic`), its event stream (`/events`), `/info`,
-  every `POST /api/*` and the `/ws` text commands (`media:`, `launch:`); `/ws` takes only binary
-  trackpad frames, and the PIN page moved to assets/remote/pair.html.
-* `/ws/remote` (`deck/proto.rs`, at most 4 sockets, 1 KB messages, JSON text): phone `hello {v}`
+* The app's files are embedded, `no-cache` with an ETag hashed at compile time (304 when current); nothing is written
+  to disk. Remote Phase 5A (2026-12-15) removed the classic page, its event stream and every POST route.
+* The `remote` connection (`deck/proto.rs`, at most 4 sockets, 1 KB messages, JSON text): phone `hello {v}`
   first, `sub {tab}`, `ping`, `cmd {id, op, arg}` (Pilox Remote's own commands, or a shared action
   through `remote::parse_action` and the two-tap power guard: media, volume, mute, brightness,
   Focus start / pause / resume / end, Lock, Display off, Sleep); PC `welcome {v, pc}`, `state {tab, data}`, `ack {id,
@@ -719,7 +734,7 @@ firewall rule and adapter logic:
   socket, its wake event and the server's stop (no polling; it ends a phone silent for 60 s).
   T0 keeps one list of Remote sockets; a socket carries the tab it has open, and T0 builds a
   tab's state only while some socket has it open (Phase 1: Home = the app's snapshot, the other
-  tabs `null`). Regenerate tells open sockets `bye
+  tabs `null`). A removed phone's sockets are told `bye
   unpaired`; a new PIN alone (pairing lockout) keeps them. The page closes its socket while it
   is hidden.
 * Remote Phase 2 (Home): Pilox Remote's own commands (`proto::remote_cmd`: `media/seek-to`,
@@ -730,9 +745,9 @@ firewall rule and adapter logic:
   arrive as window messages. The song's lyrics go in their own `lyrics` message to sockets on
   Home only, built and sent when the song, status, offset or line count changes (at most 300
   lines); the phone moves the highlight on its own clock.
-* Remote Phase 3 (Control): no new socket. Trackpad = the classic `/ws` (5-byte frames,
-  coalesced 8 ms), Live Screen = `/ws/mirror` (unchanged), each opened by the page only while
-  its mode is on screen. Keys are `cmd`s on `/ws/remote` (`proto::key_cmd`, protocol version 3):
+* Remote Phase 3 (Control): no new socket. Trackpad = a `pad` connection (5-byte frames,
+  coalesced 8 ms), Live Screen = a `mirror` connection, each opened by the page only while
+  its mode is on screen. Keys are `cmd`s on the `remote` connection (`proto::key_cmd`, protocol version 3):
   `key/press <name>` from a fixed allowlist (`trackpad::Combo`: Esc, Enter, Win+D, Alt+Tab,
   Ctrl+C/V/Z, each pressed and released in one SendInput), `key/back <1..64>` and `key/type
   <text>` (no control character, 16 bytes per command, KEYEVENTF_UNICODE with no modifier, so
@@ -740,7 +755,7 @@ firewall rule and adapter logic:
   `POST` routes. Every SendInput path in `platform::input` (trackpad batches included, which had
   no guard before) passes one gate that refuses tests and scripted runs. A trackpad socket that
   ends with a button down releases it (`trackpad::Held`).
-* Remote Phase 4A (Apps): protocol version 4, still only `cmd`s on `/ws/remote` (`proto::apps_cmd`,
+* Remote Phase 4A (Apps): protocol version 4, still only `cmd`s on the `remote` connection (`proto::apps_cmd`,
   never `POST` routes). The phone names only what the PC published: outputs, pinned apps and
   catalog apps by a key (`deck::apps::key`, 8 hex digits of FNV-1a over the PC's own endpoint
   id or target; never sent the path), mixer rows by process id, macros by an allowlisted id
@@ -756,7 +771,7 @@ firewall rule and adapter logic:
   session, `ISimpleAudioVolume` writes tagged with Pilox's own context GUID so they are not
   echoed), reads the outputs, the pinned apps' running state (a process snapshot, `.lnk`
   targets resolved) and their icons (the shell's icons at 96 px in the existing helper
-  process, PNG in memory, served at `GET /<token>/icon/<key>`, immutable). The last socket
+  process, PNG in memory, sent for a `pic` message). The last socket
   leaving (another tab, close, hidden page, Remote off) stops the mixer (every registration
   undone, COM released) and drops every list and icon. The Add sheet's catalog (common apps +
   Start menu shortcuts + Start's All apps, read in a `pilox.exe --apps` child so the
@@ -776,8 +791,7 @@ firewall rule and adapter logic:
   and when Windows' foreground lock refuses, once more with T2's input attached to the
   foreground thread for the call; no input is injected.
 * Remote Phase 4B (Transfer, protocol version 6): `clip/send <text>`, `clip/pull` and `url/open
-  <link>` on `/ws/remote` (`proto::transfer_cmd`, pure checks in `deck/transfer.rs`; never POST
-  routes). Only these two text-carrying commands may exceed the 1 KB message limit, up to a 160 KB
+  <link>` on the `remote` connection (`proto::transfer_cmd`, pure checks in `deck/transfer.rs`). Only these two text-carrying commands may exceed the 1 KB message limit, up to a 160 KB
   frame (the socket's read buffer stays at 4 KB). Send: at most 64 KB of UTF-8, no NUL, not
   blank, LF made CRLF; T0 sets it as Pilox's own clipboard write. Pull: the connection thread
   posts a one-shot channel and waits at most 1.5 s (T0 never waits); T0 reads only text
@@ -785,12 +799,12 @@ firewall rule and adapter logic:
   text, 413 over 64 KB (never cut), 409 busy; the text rides on the `ack`. Open URL: `http` or
   `https`, a host (letters, digits, `-`, `.`, bracketed IPv6) and optional port, no user part,
   printable ASCII without space or `"<>\^`{|}`, at most 2 KB; T2 opens it (`appbar::shell_open`).
-  Files: the phone posts one file per request to the existing `/<token>/upload` (streamed in
-  64 KB reads, cap `deck.upload_cap_mb`, names refused rather than repaired, " (2)" for a taken
-  name); the answer now names the saved files, every saved file gets the Internet zone mark
+  Files: the phone sends each file on an `upload` connection of its own (`deck/files.rs`, in 64 KB
+  pieces, cap `deck.upload_cap_mb`, names refused rather than repaired, " (2)" for a taken
+  name); the answer names the saved file, every saved file gets the Internet zone mark
   (`:Zone.Identifier`, ZoneId=3), and a request that fails deletes all of its files. T0 keeps
   the last 8 received names while the remote is on. The Transfer state (folder label, cap,
-  received, the shelf files shared for `/file/<id>`) is built only while a phone has Transfer
+  received, the shelf files shared for a `file` connection) is built only while a phone has Transfer
   open. Scripted runs keep Send's text in a stand-in (`DeckModule.test_clip`) that Pull reads,
   open no link and save uploads in the test folder. No polling anywhere; text, links and file
   names are never logged.
@@ -798,7 +812,7 @@ firewall rule and adapter logic:
   files on the PC (`filepick::open_files`, multi-select, its own STA thread); `transfer::Offers`
   on T0 (ids from 1, never reused in a run, repeats skipped, at most 64) outlives the remote going
   off and on; sizes and existence are read on T2. Every Remote socket is told `offer {files}`
-  (id, name, bytes); `/file/<id>` serves by id. An open page saves each offered file itself, one
+  (id, name, bytes); a `file` connection serves by id. An open page saves each offered file itself, one
   download per file 400 ms apart; files offered while it was closed are only listed.
 * Remote Phase 5B (System, protocol version 9): `sys/mute|night-light|keep-awake 0|1`,
   `reminder/add <unix ms> <text>` (422 without a time, an hour in the past or over a year ahead;

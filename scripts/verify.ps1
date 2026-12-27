@@ -86,6 +86,7 @@ Stop-Pilox
 Step 'cargo fmt --check' { cargo fmt --check }
 Step 'cargo clippy' { cargo clippy --release --all-targets -- -D warnings }
 Step 'cargo test' { cargo test }
+if (Get-Command node -ErrorAction SilentlyContinue) { Step 'seal (the phone page''s cryptography against the standards)' { node scripts\seal.mjs } } else { Write-Host 'seal.mjs skipped: no Node on this PC' }
 Step 'cargo build --release' { cargo build --release }
 Measure-Step 'measure (idle)'
 Measure-Step 'measure (active, settings view)' @('-Scenario', 'settings')

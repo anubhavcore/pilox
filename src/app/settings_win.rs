@@ -40,7 +40,7 @@ use super::App;
 
 /// Settings › Remote's own note, while nothing else has to be said.
 const REMOTE_NOTE: &str =
-    "For your home Wi-Fi only. The connection is not encrypted: others on the network could read it.";
+    "Encrypted. Still, use it on Wi-Fi you trust: the page your phone loads could be swapped on the way.";
 pub const STEP_OPEN: u8 = 1;
 pub const STEP_TAB_APPEARANCE: u8 = 2;
 pub const STEP_THEME_NEXT: u8 = 3;
@@ -281,6 +281,8 @@ pub(super) struct SettingsWin {
     wheel_acc: i32,
     /// Remote's Launcher apps sub-view is open (its list scrolls with `scroll`).
     launcher: bool,
+    /// Remote's list of paired phones is open, likewise.
+    phones: bool,
     /// The widget the colour wheel edits.
     selected: Option<CellId>,
     hsv: (f32, f32, f32),
@@ -462,6 +464,7 @@ impl App {
             scroll: 0,
             wheel_acc: 0,
             launcher: false,
+            phones: false,
             selected,
             hsv,
             scale: s,
@@ -1001,6 +1004,11 @@ impl App {
                     d.detail_scroll = sw.map_or(0, |s| s.scroll);
                     return d;
                 }
+                if sw.is_some_and(|s| s.phones) {
+                    d.phones = Some(self.deck_phones());
+                    d.detail_scroll = sw.map_or(0, |s| s.scroll);
+                    return d;
+                }
                 d.remote = Some(self.remote_data());
                 let typed = crate::modules::deck::parse_bind_address(&st.deck.address)
                     .filter(|a| !a.is_loopback())
@@ -1088,6 +1096,7 @@ impl App {
             sw.scroll = 0;
             sw.wheel_acc = 0;
             sw.launcher = false;
+            sw.phones = false;
         }
         self.settings_note = None;
         let data = self.settings_page_data(tab);
@@ -1640,7 +1649,7 @@ impl App {
                 self.update_lyric();
             }
             Button::Agent(i) => self.agents_setup_click(i),
-            Button::RemoteRegenerate => self.deck_regenerate(),
+            Button::RemoteNewCode => self.deck_new_code(),
             Button::RemoteFirewall => self.deck_allow_firewall(),
             Button::RemoteNetwork => self.deck_open_network(),
             Button::RemoteAdapter => self.deck_next_adapter(persist),
@@ -1659,6 +1668,16 @@ impl App {
                     self.worker.send(Job::P8(P8Job::LauncherApps));
                 }
             }
+            Button::PhonesOpen | Button::PhonesBack => {
+                let open = b == Button::PhonesOpen;
+                if let Some(sw) = self.settings_win.as_mut() {
+                    sw.phones = open;
+                    sw.scroll = 0;
+                    sw.wheel_acc = 0;
+                }
+                log!("settings: phones {}", if open { "open" } else { "closed" });
+            }
+            Button::PhoneRemove(i) => self.deck_forget(i),
             Button::LauncherRemove(i) => {
                 if self.settings.launcher_remove(i) {
                     self.launcher_changed(persist);
@@ -1943,6 +1962,14 @@ impl App {
         }
         self.settings_refresh();
         self.deck_apps_pins_changed();
+    }
+
+    /// `--demo --scenario remote`: a click on Settings › Remote's Phones.
+    pub(super) fn demo_phones(&mut self) {
+        self.demo_settings_click(|l| {
+            let at = l.buttons.iter().find(|(b, _)| *b == Button::PhonesOpen);
+            at.map(|(_, r)| r.center())
+        });
     }
 
     /// `--demo --scenario launcher`: Settings › Remote, then the clicks a pointer would make

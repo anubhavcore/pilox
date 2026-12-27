@@ -3,8 +3,8 @@
 // the page never registers it. It keeps the app shell so the home-screen app opens and
 // says "PC unreachable" when the PC is away. Network first: a new Pilox build is picked up
 // at once. Only the shell's own files are cached; live data never is.
-const CACHE = "pilox-remote-2";
-const SHELL = ["./", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
+const CACHE = "pilox-remote-3";
+const SHELL = ["./", "pair", "seal.js", "manifest.webmanifest", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

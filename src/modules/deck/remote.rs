@@ -202,14 +202,6 @@ pub fn art_bmp(bgra: &[u8], px: u32) -> Option<Vec<u8>> {
     Some(b)
 }
 
-/// The art route's query: exactly `v=<digits>` (the generation, which makes the URL change
-/// with the cover so the phone may cache it for good). Pure.
-pub fn art_query_ok(query: &str) -> bool {
-    query
-        .strip_prefix("v=")
-        .is_some_and(|g| !g.is_empty() && g.len() <= 20 && g.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The position for an absolute seek to `secs`, 100 ns ticks: clamped to the track (only to
 /// its start when the duration is unknown: a source that reports no length must not snap to
 /// 0:00). Pure.
@@ -366,7 +358,6 @@ mod tests {
         // Bottom-up: the first pixel of the image is the first pixel of the last row.
         assert_eq!(&b[54 + row * 2..54 + row * 2 + 3], &[1, 2, 3]);
         assert!(art_bmp(&bgra[1..], px).is_none());
-        assert!(art_query_ok("v=12") && !art_query_ok("v=") && !art_query_ok("x=1&v=2"));
     }
 
     #[test]

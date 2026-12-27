@@ -123,6 +123,7 @@ pub fn deck_hint(link: &Link, pin: Option<&str>) -> String {
             None => "Scan with the phone \u{00B7} same Wi-Fi".to_owned(),
         },
         Link::Failed => "That address is not this PC\u{2019}s (or is in use)".to_owned(),
+        Link::OldWindows => "The remote needs Windows 11 to encrypt its connection".to_owned(),
         Link::Public | Link::NoNetwork => String::new(),
     }
 }
@@ -208,8 +209,9 @@ impl App {
             shared: self.modules.deck.offers.files().to_vec(),
             // T2 reads deck.key.
             key: DeckKey {
-                token: String::new(),
                 pin: String::new(),
+                phones: Vec::new(),
+                rev: 0,
             },
             key_dir: None,
             watch: !scripted,
@@ -385,6 +387,14 @@ impl App {
                 self.modules.deck.set_key(k);
                 self.content.deck.forget_code();
             }
+            DeckEvent::NewCode(k) => {
+                self.modules.deck.set_key(k);
+                if let Some(s) = &self.modules.deck.server {
+                    s.new_code();
+                }
+                self.content.deck.forget_code();
+            }
+            DeckEvent::NoCipher => self.modules.deck.link = Link::OldWindows,
             DeckEvent::KeyRead(k) => {
                 if self.modules.deck.key.is_none() {
                     self.modules.deck.key = Some(k);
@@ -496,7 +506,7 @@ impl App {
     }
 
     /// A new adapter list: while on with an automatic address, a chosen adapter whose address
-    /// is no longer the bound one restarts the server there (same token and PIN); one that has
+    /// is no longer the bound one restarts the server there (same PIN and phones); one that has
     /// become public turns it off, as a start there would have been refused.
     fn deck_status(&mut self, s: deck::RemoteStatus) {
         self.modules.deck.status = s;
@@ -866,20 +876,40 @@ impl App {
         }
     }
 
-    /// Regenerate: a new token and PIN (T2 writes deck.key); the old token stops working at
-    /// once.
-    pub(super) fn deck_regenerate(&mut self) {
-        let url_for = self
-            .modules
-            .deck
-            .server
-            .as_ref()
-            .map(|s| (s.addr(), s.port()));
-        log!("deck: regenerate");
-        self.worker.send(Job::P8(P8Job::DeckRegenerate {
-            url_for,
-            test_dir: self.opts.data_dir.clone(),
-        }));
+    /// New code: a new PIN (T2 writes deck.key). The paired phones stay; each can be removed.
+    pub(super) fn deck_new_code(&mut self) {
+        if let Some(k) = self.modules.deck.key.clone() {
+            log!("deck: new code asked for");
+            self.worker.send(Job::P8(P8Job::DeckNewCode(k)));
+        }
+    }
+
+    /// Settings › Remote › Phones: the paired phones, and when each was last here.
+    pub(super) fn deck_phones(&self) -> Vec<(String, String)> {
+        let phones = self.modules.deck.key.as_ref().map(|k| &k.phones[..]);
+        let day = |secs: i64| {
+            let t = platform::time::local_of_unix(secs)?;
+            Some(platform::time::day_name(&platform::time::now(), &t))
+        };
+        let row = |p: &crate::store::deck_key::Phone| {
+            let used = match day(p.seen) {
+                Some(d) if d == "Today" => "Used today".to_owned(),
+                Some(d) => format!("Last used {d}"),
+                None => String::new(),
+            };
+            (p.name.clone(), used)
+        };
+        phones.unwrap_or_default().iter().map(row).collect()
+    }
+
+    /// Takes phone `i` of that list its key away: it is told, and has to pair again.
+    pub(super) fn deck_forget(&mut self, i: usize) {
+        let Some(k) = self.modules.deck.key.clone() else {
+            return;
+        };
+        if let Some(id) = k.phones.get(i).map(|p| p.number()) {
+            self.worker.send(Job::P8(P8Job::DeckForget(k, id)));
+        }
     }
 
     /// Allow in Firewall: the elevated netsh is the owner's step (UAC). A demo or a script
@@ -957,6 +987,7 @@ impl App {
                 format!("http://{addr}:{port}/"),
             ),
             Link::Failed => ("Address not available".to_owned(), String::new()),
+            Link::OldWindows => ("Off: it needs Windows 11".to_owned(), String::new()),
             Link::Public => ("Off: the network is public".to_owned(), String::new()),
             Link::NoNetwork => ("Off: no network to share".to_owned(), String::new()),
         };
@@ -986,6 +1017,7 @@ impl App {
             firewall,
             firewall_tone,
             pin: d.key.as_ref().map(|k| k.pin.clone()).unwrap_or_default(),
+            phones: d.key.as_ref().map_or(0, |k| k.phones.len()),
             qr: d.qr.clone(),
             auto_off: self.settings.deck.auto_off,
             allowing: d.allowing,
@@ -1148,7 +1180,9 @@ impl App {
                     Link::Off => "Off".into(),
                     Link::Starting => "Starting".into(),
                     Link::On { .. } => "On".into(),
-                    Link::Failed | Link::Public | Link::NoNetwork => "Not available".into(),
+                    Link::Failed | Link::Public | Link::NoNetwork | Link::OldWindows => {
+                        "Not available".into()
+                    }
                 },
             },
             DeckTileState {

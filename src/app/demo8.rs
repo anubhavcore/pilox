@@ -16,7 +16,8 @@ use super::App;
 
 pub const STEP_DECK_ON: u8 = 1;
 pub const STEP_DECK_OFF: u8 = 2;
-pub const STEP_DECK_REGEN: u8 = 3;
+pub const STEP_DECK_FORGET: u8 = 3;
+pub const STEP_PHONES: u8 = 75;
 pub const STEP_SETTINGS_REMOTE: u8 = 35;
 /// Launcher apps sub-view clicks: Edit, quick-add, Remove, scroll, Back (base + 0..=4).
 pub const STEP_LAUNCHER: u8 = 60;
@@ -95,7 +96,8 @@ impl App {
                 }
             }
             STEP_DECK_OFF => self.deck_off("demo"),
-            STEP_DECK_REGEN => self.deck_regenerate(),
+            STEP_DECK_FORGET => self.deck_forget(0),
+            STEP_PHONES => self.demo_phones(),
             STEP_SETTINGS_REMOTE => self.settings_open_tab(Category::Remote),
             STEP_MIRROR_DENY => {
                 if self.settings.deck.allow_mirror {
@@ -173,23 +175,25 @@ impl App {
     }
 }
 
-/// `--demo --scenario deck`: on at 7 s, the Deck tab 22-27 s, Regenerate at 30 s, off at 32 s
+/// `--demo --scenario deck`: on at 7 s, the Deck tab 22-27 s, its first phone removed at 30 s,
+/// off at 32 s
 /// (scripts\deck.ps1).
 pub const DEMO_DECK_STEPS: [(u64, u8); 5] = [
     (7_000, STEP_DECK_ON),
     (22_000, STEP_TAB_DECK),
     (27_000, STEP_COLLAPSE),
-    (30_000, STEP_DECK_REGEN),
+    (30_000, STEP_DECK_FORGET),
     (32_000, STEP_DECK_OFF),
 ];
 /// `--demo --scenario remote`: the remote on (loopback) at 1.5 s, the test folder's `offer`
-/// files offered at 2 s, Settings › Remote from 3 s (scripts\shots.ps1 -Remote), closed and off
-/// at 20 s.
-pub const DEMO_REMOTE_STEPS: [(u64, u8); 5] = [
+/// files offered at 2 s, Settings › Remote from 3 s, its list of phones from 11 s
+/// (scripts\shots.ps1 -Remote), closed and off at 20 s.
+pub const DEMO_REMOTE_STEPS: [(u64, u8); 6] = [
     (1_500, STEP_DECK_ON),
     // Send to phone with files offered (shots.ps1 puts two in the test folder's `offer`).
     (2_000, STEP_OFFER),
     (3_000, STEP_SETTINGS_REMOTE),
+    (11_000, STEP_PHONES),
     (20_000, STEP_COLLAPSE),
     (21_000, STEP_DECK_OFF),
 ];

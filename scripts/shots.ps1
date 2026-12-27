@@ -98,6 +98,9 @@ try {
         New-Item -ItemType Directory -Force $offerDir | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $offerDir 'notes.txt'), 'Pilox shot')
         [System.IO.File]::WriteAllText((Join-Path $offerDir 'photo.jpg'), 'Pilox shot')
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $phones = @(@('iPhone', 0), @('iPhone 2', 4), @('Android', 40)) | ForEach-Object { @{ id = ('{0:x16}' -f ($_[1] + 1)); key = 'ab' * 32; name = $_[0]; paired = $now - 86400 * 50; seen = $now - 86400 * $_[1] } }
+        [System.IO.File]::WriteAllText((Join-Path $script:TestDataDir 'deck.key'), (@{ pin = '482913'; phones = $phones; rev = 1 } | ConvertTo-Json -Depth 4))
         Start-Sleep -Milliseconds 6500
         $sw = Find-PiloxWindow 'PiloxSettings' -TargetPid $p.Id
         if ($sw -eq [IntPtr]::Zero) { Write-Host 'FAIL: no Settings window at 6.5 s' } else {
@@ -113,6 +116,13 @@ try {
             Write-Host "saved $path (${w}x$h)"
             $s = [PiloxNative]::GetDpiForWindow($sw) / 96.0
             Save-Zoom $bmp ([int](296 * $s)) ([int](140 * $s)) ([int](236 * $s)) ([int](236 * $s)) 3 (Join-Path $shots 'zoom_settings_remote_qr.png')
+            $bmp.Dispose()
+            # The list of paired phones, which the scenario opens at 11 s.
+            $wait = ($p.StartTime.AddSeconds(13) - (Get-Date)).TotalMilliseconds
+            if ($wait -gt 0) { Wait-Pumping ([int]$wait) }
+            $bmp = [PiloxScreen]::Capture($rc.Left, $rc.Top, $w, $h)
+            Save-Png $bmp (Join-Path $shots 'settings_phones.png')
+            Write-Host 'saved settings_phones.png'
             $bmp.Dispose()
             $form.Close(); $form.Dispose()
         }

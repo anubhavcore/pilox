@@ -1,7 +1,7 @@
 //! PC Deck request handling, the security-critical pure part (ARCHITECTURE §9.4): HTTP/1.1
-//! head parsing, access-token check, upload filename sanitising. No sockets, no file system.
+//! head parsing, the PIN's check, upload filename sanitising. No sockets, no file system.
 //!
-//! The Deck serves only its own page, so the parser is a strict allow-list, not a general
+//! The Deck serves only its own page and one WebSocket address, so the parser is a strict allow-list, not a general
 //! HTTP implementation: anything it does not expect is rejected rather than interpreted.
 
 use std::hint::black_box;
@@ -11,23 +11,14 @@ use std::time::{Duration, Instant};
 pub const MAX_HEAD_BYTES: usize = 8 * 1024;
 /// Header lines kept per request; more is rejected (431).
 pub const MAX_HEADERS: usize = 32;
-/// 128-bit token, lower-case hex.
-pub const TOKEN_CHARS: usize = 32;
 /// Upload names longer than this are rejected; leaves room for the folder and a " (n)" suffix.
 const MAX_NAME_CHARS: usize = 120;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Method {
-    Get,
-    Post,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpError {
     BadRequest,
     MethodNotAllowed,
     TooLarge,
-    NotImplemented,
     VersionNotSupported,
 }
 
@@ -37,16 +28,14 @@ impl HttpError {
             HttpError::BadRequest => 400,
             HttpError::MethodNotAllowed => 405,
             HttpError::TooLarge => 431,
-            HttpError::NotImplemented => 501,
             HttpError::VersionNotSupported => 505,
         }
     }
 }
 
-/// A parsed request head borrowing from the receive buffer.
+/// A parsed GET request's head, borrowing from the receive buffer.
 #[derive(Debug)]
 pub struct Head<'a> {
-    pub method: Method,
     /// Path without the query. Only `[A-Za-z0-9._~/-]`, no empty, "." or ".." segment.
     pub path: &'a str,
     pub query: &'a str,
@@ -61,11 +50,6 @@ impl<'a> Head<'a> {
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| *v)
-    }
-
-    pub fn content_length(&self) -> Option<u64> {
-        // Validated as digits in `parse_head`.
-        self.header("content-length")?.parse().ok()
     }
 }
 
@@ -110,14 +94,13 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(Head<'_>, usize)>, HttpError> {
             HttpError::BadRequest
         });
     }
-    let method = match method {
-        "GET" => Method::Get,
-        "POST" => Method::Post,
+    match method {
+        "GET" => {}
         m if !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase()) => {
             return Err(HttpError::MethodNotAllowed)
         }
         _ => return Err(HttpError::BadRequest),
-    };
+    }
     let (path, query) = split_target(target)?;
 
     let mut headers = [("", ""); MAX_HEADERS];
@@ -135,26 +118,8 @@ pub fn parse_head(buf: &[u8]) -> Result<Option<(Head<'_>, usize)>, HttpError> {
         count += 1;
     }
 
-    // Chunked request bodies are not supported, and a body length that can be read two ways
-    // is how request smuggling starts: one Content-Length value, digits only.
-    let mut length: Option<&str> = None;
-    for (name, value) in &headers[..count] {
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return Err(HttpError::NotImplemented);
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            let digits =
-                !value.is_empty() && value.len() <= 18 && value.bytes().all(|b| b.is_ascii_digit());
-            if !digits || length.is_some_and(|seen| seen != *value) {
-                return Err(HttpError::BadRequest);
-            }
-            length = Some(value);
-        }
-    }
-
     Ok(Some((
         Head {
-            method,
             path,
             query,
             headers,
@@ -192,24 +157,9 @@ fn split_target(target: &str) -> Result<(&str, &str), HttpError> {
     }
 }
 
-/// "/<token>/rest" -> (token, "/rest"). The token must have the exact shape of ours; whether it
-/// is the right one is `token_eq`'s job.
-pub fn split_token(path: &str) -> Option<(&str, &str)> {
-    let rest = path.strip_prefix('/')?;
-    let (token, tail) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
-    };
-    let shape = token.len() == TOKEN_CHARS
-        && token
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    shape.then_some((token, tail))
-}
-
 /// Compares without an early exit, so response time does not reveal how many leading
-/// characters of a guess were right. Time depends only on the expected token's length.
-pub fn token_eq(given: &[u8], expected: &[u8]) -> bool {
+/// characters of a guess were right. Time depends only on the expected text's length.
+fn same(given: &[u8], expected: &[u8]) -> bool {
     let mut diff = u8::from(given.len() != expected.len());
     for (i, &e) in expected.iter().enumerate() {
         diff |= e ^ given.get(i).copied().unwrap_or(0);
@@ -312,7 +262,7 @@ impl PinGate {
             self.wrong = 0;
         }
         let digits = pin_body(given);
-        if token_eq(digits.unwrap_or(b"x"), pin) && digits.is_some() {
+        if same(digits.unwrap_or(b"x"), pin) && digits.is_some() {
             self.wrong = 0;
             return Pair::Ok;
         }
@@ -387,31 +337,24 @@ pub fn with_suffix(name: &str, n: u32) -> String {
 mod tests {
     use super::*;
 
-    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
-
     fn err(req: &[u8]) -> HttpError {
         parse_head(req).expect_err("must be rejected")
     }
 
     #[test]
     fn parses_a_normal_request() {
-        let req = b"POST /0123456789abcdef0123456789abcdef/upload?n=1 HTTP/1.1\r\nHost: 192.168.1.5:5001\r\ncontent-LENGTH:  12 \r\nX-Empty:\r\n\r\nhello world!";
+        let req = b"GET /icon-192.png?n=1 HTTP/1.1\r\nHost: 192.168.1.5:5001\r\nupgrade:  WebSocket \r\nX-Empty:\r\n\r\nhello world!";
         let (head, body) = parse_head(req).unwrap().unwrap();
-        assert_eq!(head.method, Method::Post);
-        assert_eq!(head.path, "/0123456789abcdef0123456789abcdef/upload");
+        assert_eq!(head.path, "/icon-192.png");
         assert_eq!(head.query, "n=1");
         assert_eq!(head.header("HOST"), Some("192.168.1.5:5001"));
         assert_eq!(head.header("x-empty"), Some(""));
         assert_eq!(head.header("cookie"), None);
-        assert_eq!(head.content_length(), Some(12));
+        assert_eq!(head.header("Upgrade"), Some("WebSocket"));
         assert_eq!(&req[body..], b"hello world!");
 
         let (get, n) = parse_head(b"GET / HTTP/1.0\r\n\r\n").unwrap().unwrap();
-        assert_eq!(
-            (get.method, get.path, get.query, n),
-            (Method::Get, "/", "", 18)
-        );
-        assert_eq!(get.content_length(), None);
+        assert_eq!((get.path, get.query, n), ("/", "", 18));
         assert!(parse_head(b"GET /a/ HTTP/1.1\r\n\r\n").unwrap().is_some());
     }
 
@@ -481,10 +424,6 @@ mod tests {
             b"GET / HTTP/1.1\r\nA: b\rc\r\n\r\n",
             b"GET / HTTP/1.1\r\nA: \0\r\n\r\n",
             b"GET / HTTP/1.1\r\nA: \xC3\xA9\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: \r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-            b"POST / HTTP/1.1\r\nContent-Length: 9999999999999999999\r\n\r\n",
         ];
         for req in bad {
             assert_eq!(
@@ -494,29 +433,22 @@ mod tests {
                 String::from_utf8_lossy(req)
             );
         }
-        // The same length twice is harmless.
-        assert!(
-            parse_head(b"POST / HTTP/1.1\r\nContent-Length: 5\r\ncontent-length: 5\r\n\r\n")
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(err(b"PUT / HTTP/1.1\r\n\r\n"), HttpError::MethodNotAllowed);
+        // Nothing is taken over plain HTTP.
+        for m in ["POST", "PUT", "OPTIONS"] {
+            let req = format!("{m} / HTTP/1.1\r\n\r\n");
+            assert_eq!(err(req.as_bytes()), HttpError::MethodNotAllowed);
+        }
         assert_eq!(
             err(b"GET / HTTP/2.0\r\n\r\n"),
             HttpError::VersionNotSupported
         );
         assert_eq!(
-            err(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
-            HttpError::NotImplemented
-        );
-        assert_eq!(
             [
                 HttpError::BadRequest.status(),
                 HttpError::MethodNotAllowed.status(),
-                HttpError::NotImplemented.status(),
                 HttpError::VersionNotSupported.status()
             ],
-            [400, 405, 501, 505]
+            [400, 405, 505]
         );
     }
 
@@ -554,28 +486,11 @@ mod tests {
     }
 
     #[test]
-    fn token_routing() {
-        let with_tail = format!("/{TOKEN}/ws");
-        assert_eq!(split_token(&with_tail), Some((TOKEN, "/ws")));
-        let bare = format!("/{TOKEN}");
-        assert_eq!(split_token(&bare), Some((TOKEN, "/")));
-        let upper = format!("/{}/ws", TOKEN.to_uppercase());
-        for bad in ["", "/", "/short/ws", "ws", upper.as_str(), &with_tail[1..]] {
-            assert_eq!(split_token(bad), None, "{bad:?}");
+    fn comparing_finds_every_difference() {
+        assert!(same(b"012345", b"012345") && same(b"", b""));
+        for other in [&b"012344"[..], b"112345", b"01234", b"0123456", b""] {
+            assert!(!same(other, b"012345"), "{other:?}");
         }
-
-        let t = TOKEN.as_bytes();
-        assert!(token_eq(t, t));
-        let mut last = t.to_vec();
-        last[TOKEN_CHARS - 1] ^= 1;
-        let mut first = t.to_vec();
-        first[0] ^= 1;
-        assert!(!token_eq(&last, t) && !token_eq(&first, t));
-        assert!(!token_eq(&t[..31], t) && !token_eq(b"", t));
-        let mut longer = t.to_vec();
-        longer.push(b'0');
-        assert!(!token_eq(&longer, t));
-        assert!(token_eq(b"", b""));
     }
 
     #[test]

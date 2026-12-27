@@ -184,7 +184,7 @@ pub struct DeckSettings {
     /// stays reachable until the owner turns it off.
     pub auto_off: bool,
     /// Let a paired phone view this screen live (Step 9c). On by default: a phone still needs
-    /// the token, and the island shows MIRROR while one watches.
+    /// its key, and the island shows MIRROR while one watches.
     pub allow_mirror: bool,
     /// The port the owner's start listens on (Pilox Remote Phase 1): fixed, so the phone's
     /// home-screen app keeps the same address across restarts. When it is taken, that start

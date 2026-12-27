@@ -335,7 +335,7 @@ impl AppsCmd {
 }
 
 /// What the PC last published on the Apps tab: the keys a command may name, and the icons
-/// `GET /<token>/icon/<key>` serves. T0 builds a new one whenever the tab's state changes;
+/// a phone may ask for (`proto::Pic::Icon`). T0 builds a new one whenever the tab's state changes;
 /// connection threads read it.
 #[derive(Debug, Default)]
 pub struct AppsIndex {

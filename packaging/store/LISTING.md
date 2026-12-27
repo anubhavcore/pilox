@@ -51,6 +51,6 @@ No account is needed. Start Pilox and move the pointer to the top centre of the 
 click opens it. Everything else is reached from its tabs and the gear. The dock (Settings › Desktop) is off by
 default; while it is on it hides the Windows taskbar at the user's request and gives it back when it is switched
 off, when Pilox ends, and also when Pilox is ended by force. The phone remote (Settings › Remote) is off by
-default and answers only paired phones on the local network.
+default, encrypted, and answers only paired phones on the local network.
 
 **Pictures:** `listing-icon-1080.png` (app icon, 1:1), and at least one screenshot of 1366 x 768 or larger.

@@ -17,6 +17,7 @@ In Pilox's own data folder, for you alone:
   never kept;
 - the names and places of the files you put on the shelf (the files stay where they are);
 - lyrics of songs you played, if lyrics are on;
+- the phones you paired with the remote: a name such as "iPhone", a key, and the day each was last used;
 - a technical log of at most 2 MB. It never contains clipboard text, notifications, file names, lyrics or
   addresses.
 
@@ -46,8 +47,9 @@ Nothing, until you switch on one of these. Each is off at first:
 | OBS | commands to OBS | OBS on the same PC |
 
 These services have privacy policies of their own. The phone remote answers only phones that were paired with
-the code on your PC and that you allowed there. It is meant for your home network: its connection is not
-encrypted, so somebody else on that network could read it.
+the code on your PC and that you allowed there. Its connection
+is encrypted, with a key of its own for each phone, which you can take away again. Use it on Wi-Fi you trust all
+the same: the page that your phone loads is not protected against somebody who can change the network's traffic.
 
 ## Children
 

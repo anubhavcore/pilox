@@ -1,4 +1,4 @@
-//! Phone speaker (Step 9c-audio): the PC's sound on `/<token>/ws/audio`, opt-in from the
+//! Phone speaker (Step 9c-audio): the PC's sound on a sealed connection (`Open::Audio`), opt-in from the
 //! mirror dock. The connection thread captures the default render endpoint in its own mix
 //! format (no engine resampling), converts here to 16-bit little-endian stereo at the same
 //! rate and sends whole 20 ms packets as binary messages; a JSON header (text) announces the
@@ -30,16 +30,6 @@ pub fn header_json(rate: u32, pc_muted: bool) -> String {
 /// engage too. No `sampleRate`, so playback keeps its schedule.
 pub fn mute_json(pc_muted: bool) -> String {
     format!("{{\"pcMuted\":{pc_muted}}}")
-}
-
-/// The audio socket's query: empty leaves the PC's speakers alone (scripted runs), `mute=1`
-/// mutes them for the session from the first packet. Anything else is refused (`None`).
-pub fn parse_query(q: &str) -> Option<bool> {
-    match q {
-        "" => Some(false),
-        "mute=1" => Some(true),
-        _ => None,
-    }
 }
 
 /// What a phone may say on the audio socket.
@@ -270,14 +260,5 @@ mod tests {
         assert_eq!(parse_text("mute 0"), Some(Control::Mute(false)));
         assert_eq!(parse_text("mute"), None);
         assert_eq!(parse_text("mute 2"), None);
-    }
-
-    #[test]
-    fn query_mutes_only_on_the_exact_flag() {
-        assert_eq!(parse_query(""), Some(false));
-        assert_eq!(parse_query("mute=1"), Some(true));
-        for bad in ["mute=0", "mute=1&x=1", "mute", "MUTE=1", "v=1"] {
-            assert_eq!(parse_query(bad), None, "{bad}");
-        }
     }
 }

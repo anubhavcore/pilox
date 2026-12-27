@@ -30,24 +30,28 @@ button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
 <h1>Pair with your PC</h1><p>Type the 6-digit PIN from<br><b>Pilox Settings &rsaquo; Remote</b></p>
 <input id="p" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*" aria-label="PIN" aria-describedby="m" autofocus>
 <button id="b">Pair</button><div id="m" role="status"></div>
+<script src="/seal.js"></script>
 <script>
 const p=document.getElementById('p'),m=document.getElementById('m');
 let busy=false;
 function say(t,wait){m.textContent=t;m.className=wait?'wait':''}
-async function go(){if(busy)return;const v=p.value.replace(/\D/g,'');if(v.length!==6){say('The PIN has six digits.');p.focus();return}
+const WHY={401:'That is not the PIN. Look again on your PC.',403:'Pairing is closed. On your PC, open Settings › Remote again, then try once more.',
+409:'This phone was not allowed. Look at the top of your PC’s screen and try again.',423:'Your PC’s list of phones is full. Remove one there, in Settings › Remote.',
+429:'Too many tries. Wait a minute, then use the new PIN.'};
+// This phone's name and key for this PC; index.html opens every connection with them.
+function kept(){try{return JSON.parse(localStorage.getItem('pilox.phone'))||{}}catch(e){return{}}}
+function go(){if(busy)return;const v=p.value.replace(/\D/g,'');if(v.length!==6){say('The PIN has six digits.');p.focus();return}
 // The answer to a right PIN comes from the person at the PC.
 busy=true;const w=setTimeout(()=>say('Now press Allow on your PC, at the top of its screen.',true),500);
-try{const r=await fetch('/pair',{method:'POST',body:v,headers:{'Content-Type':'text/plain'}});
-if(r.status===200){const j=await r.json();location.replace(j.url);return}
-clearTimeout(w);
-say(r.status===429?'Too many tries. Wait a minute, then use the new PIN.':
-r.status===403?'Pairing is closed. On your PC, open Settings › Remote again, then try once more.':
-r.status===409?'This phone was not allowed. Look at the top of your PC’s screen and try again.':
-'That is not the PIN. Look again on your PC.');
-if(r.status===401||r.status===429){p.value='';p.focus()}}
-catch(e){clearTimeout(w);say('Can’t reach your PC. Check that both are on the same Wi-Fi.')}
-busy=false}
+const ask={open:'pair',pin:v},old=kept().id;if(old)ask.old=old;
+const s=PiloxSeal.open(ask,null);let done=false;
+s.onopen=r=>{done=true;clearTimeout(w);
+try{localStorage.setItem('pilox.phone',JSON.stringify({id:r.id,key:r.key}));location.replace('/')}
+catch(e){say('This browser keeps nothing. Leave private browsing, then pair again.')}};
+s.onclose=e=>{if(done)return;clearTimeout(w);busy=false;
+say(WHY[e.refused]||'Can’t reach your PC. Check that both are on the same Wi-Fi.');
+if(e.refused===401||e.refused===429){p.value='';p.focus()}}}
 document.getElementById('b').onclick=go;p.onkeydown=e=>{if(e.key==='Enter')go()};p.oninput=()=>{say('')};
 // The QR code brings the PIN along, in the part of the address that is never sent.
-const h=location.hash.slice(1);if(/^\d{6}$/.test(h)){history.replaceState(null,'','/');p.value=h;go()}
+const h=location.hash.slice(1);if(/^\d{6}$/.test(h)){history.replaceState(null,'','/pair');p.value=h;go()}
 </script></main></body></html>

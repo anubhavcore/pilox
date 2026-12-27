@@ -1,36 +1,36 @@
 //! PC Deck, the phone remote (ARCHITECTURE §9.4, Phase 8, Step 9a): Pilox Remote, a phone app
 //! served from Pilox over plain HTTP on this PC's LAN address (or a typed one; loopback for
-//! scripted runs), with a 128-bit token in every path. Since Remote Phase 5 the Remote's own
-//! page and sockets are the only client (the Phase 8 page, its event stream and its POST
-//! controls are gone).
+//! scripted runs). Only the page itself is plain; all it says and gets is sealed (`seal.rs`) with a
+//! key that each paired phone has for itself.
 //!
 //! Step 9a: the LAN address comes from the best ranked adapter (`platform::net::rank_adapters`,
-//! virtual adapters never win) or the one the owner picked; the token and a 6-digit PIN live
-//! in deck.key (`store::deck_key`), created once and rotated by Regenerate; "/" serves a PIN
-//! page that trades the PIN for the page address. The Settings › Remote card and the island's
-//! Deck tab show the same QR code, PIN and status from this module.
+//! virtual adapters never win) or the one the owner picked; a 6-digit PIN and the paired phones
+//! live in deck.key (`store::deck_key`); "/pair" trades the PIN, and the owner's yes on the
+//! island, for the phone's key. The Settings › Remote card and the island's Deck tab show the
+//! same QR code, PIN and status from this module.
 //!
 //! Cold tier: nothing exists while it is off (the default, every start). On: T2 starts the
 //! server (`server.rs`: an accept thread and up to `server::MAX_CONNS` connection threads); it
 //! stays on until the owner turns it off, or, with "Turn off when idle", after 10 minutes
 //! without a request while no phone is connected: T2 drops it (listener closed, threads
-//! joined). The security-critical parsing is pure (`http.rs`, `multipart.rs`, `trackpad.rs`,
-//! `mirror.rs`) and unit tested.
+//! joined). The security-critical parsing is pure (`http.rs`, `seal.rs`, `proto.rs`,
+//! `trackpad.rs`, `mirror.rs`) and unit tested.
 //!
-//! Step 9c: screen mirroring on `/<token>/ws/mirror` (one viewer, only while "Allow screen
+//! Step 9c: screen mirroring (`Open::Mirror`; one viewer, only while "Allow screen
 //! mirroring" is on). The capture and the JPEG encoder exist only while a phone watches, on
 //! that connection's thread; nothing of it runs or stays resident otherwise.
 
 pub mod apps;
 pub mod audio;
+pub mod files;
 pub mod http;
 pub mod mirror;
 pub mod mixer;
-pub mod multipart;
 pub mod pairing;
 pub mod proto;
 pub mod qr;
 pub mod remote;
+pub mod seal;
 pub mod server;
 pub mod system;
 pub mod trackpad;
@@ -140,8 +140,13 @@ pub enum DeckEvent {
     Uploaded { name: String, bytes: u64 },
     /// An upload was refused or broke off.
     UploadFailed,
-    /// A new key is in force: Regenerate (T2) or a fresh PIN after a pairing lockout.
+    /// A newer key is in force: a phone was paired, removed or seen again, or the PIN was
+    /// replaced after a pairing lockout.
     Key(DeckKey),
+    /// The owner's New code (T2).
+    NewCode(DeckKey),
+    /// This Windows has no ChaCha20-Poly1305: the remote does not start without it.
+    NoCipher,
     /// The key file as it is (T2, for the card while the remote is off).
     KeyRead(DeckKey),
     /// A phone gave the right PIN: its connection thread waits for the owner's answer.
@@ -224,6 +229,8 @@ pub enum Link {
     Public,
     /// Not started: this PC is on no network a phone could share.
     NoNetwork,
+    /// Not started: this Windows cannot encrypt the connection (Windows 10).
+    OldWindows,
 }
 
 /// What the owner's start binds. Pure over the adapters Windows reports.
@@ -278,16 +285,16 @@ pub fn parse_bind_address(s: &str) -> Option<Ipv4Addr> {
     usable.then_some(a)
 }
 
-/// The page address a paired phone keeps. Pure.
-pub fn page_url(addr: Ipv4Addr, port: u16, token: &str) -> String {
-    format!("http://{addr}:{port}/{token}/")
+/// The page's address, the same for every phone: it holds no secret. Pure.
+pub fn page_url(addr: Ipv4Addr, port: u16) -> String {
+    format!("http://{addr}:{port}/")
 }
 
 /// The address the QR code carries: the PIN page, with the PIN in the part a browser keeps to
 /// itself. A scanned phone pairs like one that types the PIN, so the owner is asked about it
 /// too, and a photo of the code does not open the remote. Pure.
 pub fn pair_url(addr: Ipv4Addr, port: u16, pin: &str) -> String {
-    format!("http://{addr}:{port}/#{pin}")
+    format!("http://{addr}:{port}/pair#{pin}")
 }
 
 /// What a running remote does when the networks changed.
@@ -342,7 +349,7 @@ pub struct DeckModule {
     pub test_clip: Option<String>,
     /// The QR code of the page address (None while off).
     pub qr: Option<qr::Qr>,
-    /// The key the card shows (the PIN); read from deck.key, replaced by Regenerate.
+    /// The key the card shows (the PIN and the paired phones); read from deck.key.
     pub key: Option<DeckKey>,
     /// Adapters and firewall, refreshed on start, on network changes and on the card's open.
     pub status: RemoteStatus,
@@ -354,7 +361,7 @@ pub struct DeckModule {
     pub allowing: bool,
     /// The last Allow ended with the owner's "No" at the UAC prompt.
     pub allow_cancelled: bool,
-    /// The artwork's generation for `/<token>/art?v=` (moves with every new cover).
+    /// The artwork's generation, by which a phone asks for it (moves with every new cover).
     pub art_gen: u64,
     /// The last state published to the phones, without the moving parts (position, timer
     /// remaining): a new one is sent only when this changes.
@@ -446,12 +453,13 @@ impl DeckModule {
         self.rebuild_qr();
     }
 
-    /// A new key: the running server switches at once and the QR code follows the PIN.
+    /// A newer key: the running server switches at once and the QR code follows the PIN.
     pub fn set_key(&mut self, k: DeckKey) {
+        if self.key.as_ref().is_some_and(|now| k.rev <= now.rev) {
+            return;
+        }
         if let Some(s) = self.server.as_mut() {
-            if s.key() != &k {
-                s.set_key(k.clone());
-            }
+            s.set_key(k.clone());
         }
         self.key = Some(k);
         self.rebuild_qr();
@@ -618,16 +626,12 @@ mod tests {
     #[test]
     fn url_and_idle() {
         assert_eq!(
-            page_url(
-                Ipv4Addr::LOCALHOST,
-                50123,
-                "00112233445566778899aabbccddeeff"
-            ),
-            "http://127.0.0.1:50123/00112233445566778899aabbccddeeff/"
+            page_url(Ipv4Addr::LOCALHOST, 50123),
+            "http://127.0.0.1:50123/"
         );
         assert_eq!(
             pair_url(Ipv4Addr::new(192, 168, 1, 5), 47820, "012345"),
-            "http://192.168.1.5:47820/#012345"
+            "http://192.168.1.5:47820/pair#012345"
         );
         assert!(idle_off(true, 0));
         assert!(!idle_off(true, 1));

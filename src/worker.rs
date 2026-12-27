@@ -142,18 +142,17 @@ pub enum P8Job {
     /// Read the adapters (best first, `adapter` the saved pick) and the firewall status for
     /// Settings › Remote. Reads only.
     DeckStatus { adapter: String },
-    /// New token and PIN into deck.key, then `DeckEvent::Key`; `url_for` (scripted runs) also
-    /// rewrites the test folder's page address file.
-    DeckRegenerate {
-        url_for: Option<(std::net::Ipv4Addr, u16)>,
-        test_dir: Option<PathBuf>,
-    },
+    /// A new PIN into deck.key (the card's copy when there is no file), then
+    /// `DeckEvent::NewCode`. The paired phones stay.
+    DeckNewCode(crate::store::deck_key::DeckKey),
+    /// Takes this phone's key away, then `DeckEvent::Key`.
+    DeckForget(crate::store::deck_key::DeckKey, u64),
     /// Read deck.key (created on first use) for the card while the remote is off.
     DeckKeyRead,
     /// The owner's Allow in Firewall click: the elevated netsh (UAC), then the result. Never
     /// sent by a demo or a script.
     FirewallAllow,
-    /// Stop it: listener closed, threads joined, token dropped.
+    /// Stop it: listener closed, threads joined.
     DeckStop(Box<crate::modules::deck::server::Server>, Option<PathBuf>),
     /// Files to offer to the phone (picked, or the shelf's): the ones that exist come back
     /// with their sizes as `DeckEvent::Offered`. Folders and missing files are left out.
@@ -930,6 +929,11 @@ fn p8_job(
     use crate::store::deck_key;
     match job {
         P8Job::DeckStart { mut cfg, test_dir } => {
+            if !crate::modules::deck::seal::available() {
+                log!("deck: no cipher in this Windows, not started");
+                post_event(AppEvent::Deck(DeckEvent::NoCipher));
+                return;
+            }
             cfg.upload_dir = match &test_dir {
                 Some(d) => d.join("uploads"),
                 None => match platform::known_downloads() {
@@ -976,7 +980,7 @@ fn p8_job(
                 Ok(s) => {
                     // Test aid: the scripts read the page address from the test data folder.
                     if let Some(d) = &test_dir {
-                        let url = crate::modules::deck::page_url(s.addr(), s.port(), s.token());
+                        let url = crate::modules::deck::page_url(s.addr(), s.port());
                         let _ = std::fs::create_dir_all(d);
                         let _ = std::fs::write(d.join(DECK_URL_FILE), url);
                     }
@@ -1011,22 +1015,18 @@ fn p8_job(
             );
             post_event(AppEvent::Deck(DeckEvent::Status(s)));
         }
-        P8Job::DeckRegenerate { url_for, test_dir } => {
-            let Some(k) = deck_key::fresh() else {
-                log!("deck: no random key");
+        P8Job::DeckNewCode(held) => {
+            let Some(pin) = deck_key::fresh_pin() else {
+                log!("deck: no random PIN");
                 return;
             };
-            if let Some(d) = key_dir {
-                if let Err(e) = deck_key::save(d, &k) {
-                    log!("deck: key not saved: {}", e.kind());
-                    return;
-                }
-            }
-            if let (Some((addr, port)), Some(d)) = (url_for, &test_dir) {
-                let url = crate::modules::deck::page_url(addr, port, &k.token);
-                let _ = std::fs::write(d.join(DECK_URL_FILE), url);
-            }
-            log!("deck: key regenerated");
+            let k = deck_key::update(key_dir, &held, |k| k.pin = pin);
+            log!("deck: new code");
+            post_event(AppEvent::Deck(DeckEvent::NewCode(k)));
+        }
+        P8Job::DeckForget(held, id) => {
+            let k = deck_key::update(key_dir, &held, |k| k.remove(id));
+            log!("deck: phone removed, {} left", k.phones.len());
             post_event(AppEvent::Deck(DeckEvent::Key(k)));
         }
         P8Job::DeckKeyRead => {

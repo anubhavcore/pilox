@@ -1,10 +1,13 @@
-//! Pilox Remote's messages (Remote Phases 1-5B): JSON text frames on `/<token>/ws/remote`.
+//! Pilox Remote's messages (Remote Phases 1-5B): JSON text messages on a sealed
+//! connection (`seal::Open::Remote`).
 //!
 //! Phone -> PC: `hello {v}` first, then `sub {tab}` whenever the open tab changes, `ping`
 //! (every 20 s while the page is visible) and `cmd {id, op, arg}`, where `op` and `arg` are
 //! one of Pilox Remote's own commands (`remote_cmd`, `key_cmd`, `apps_cmd`, `transfer_cmd`,
 //! `system::system_cmd`) or one of the shared actions (`remote::parse_action`: media, volume,
 //! Focus, power).
+//! `pic {id, op, arg}` asks for a picture (`art` by its generation, `icon` by its key), answered with
+//! bytes: the id (u32, little-endian), then the picture, or nothing when there is none.
 //! PC -> phone: `welcome {v, pc}`, `state {tab, data}` (only for the tab the phone has open),
 //! `lyrics {data}` (the song's lines, to phones on Home, once per change), `catalog {data}`
 //! (the Add sheet's apps, to phones on Apps, when asked), `offer {files}` (the files just offered
@@ -31,8 +34,9 @@ use super::transfer::{self, TransferCmd};
 /// Apps tab's commands and `catalog`, Phase 4A; 5: mixer Solo and Open Windows, Phase 4A.2;
 /// 6: the Transfer tab's commands and a Pull's `ack` text, Phase 4B; 7: `offer`, and the
 /// offered files' ids and sizes, Phase 4B.2; 8: `offer` lists the files, Phase 4B.3; 9: the
-/// System tab's state and commands, Restart / Shutdown, `cpu`, Phase 5B).
-pub const VERSION: u32 = 9;
+/// System tab's state and commands, Restart / Shutdown, `cpu`, Phase 5B; 10: sealed connections and
+/// `pic`).
+pub const VERSION: u32 = 10;
 /// The largest message the PC reads (a `cmd` is well under 100 bytes).
 pub const MAX_MESSAGE: usize = 1024;
 /// The largest frame the socket reads: a `clip/send` of `transfer::MAX_CLIP_BYTES` with room
@@ -97,6 +101,19 @@ pub enum ClientMsg {
         op: String,
         arg: String,
     },
+    /// A picture for the page.
+    Pic {
+        id: u32,
+        pic: Pic,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Pic {
+    /// The cover of this generation (Home's `art`).
+    Art(u64),
+    /// An Apps tab icon by its key.
+    Icon(String),
 }
 
 #[derive(Deserialize)]
@@ -154,6 +171,15 @@ pub fn parse(text: &str) -> Option<ClientMsg> {
             let arg = r.arg.unwrap_or_default();
             let fits = long_arg(&op) || arg.len() as u64 <= super::remote::MAX_ACTION_BODY;
             (op_ok(&op) && fits).then_some(ClientMsg::Cmd { id: r.id?, op, arg })
+        }
+        "pic" if only(false, false, true) => {
+            let arg = r.arg?;
+            let pic = match r.op.as_deref()? {
+                "art" => Pic::Art(digits(&arg, 15)? as u64),
+                "icon" if apps::key_ok(&arg) => Pic::Icon(arg),
+                _ => return None,
+            };
+            Some(ClientMsg::Pic { id: r.id?, pic })
         }
         _ => None,
     }
@@ -389,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn pictures_are_asked_for_by_name() {
+        let p = |op: &str, arg: &str| {
+            parse(&format!(
+                r#"{{"t":"pic","id":4,"op":"{op}","arg":"{arg}"}}"#
+            ))
+        };
+        let want = |pic| Some(ClientMsg::Pic { id: 4, pic });
+        assert_eq!(p("art", "12"), want(Pic::Art(12)));
+        assert_eq!(p("icon", "00aabbcc"), want(Pic::Icon("00aabbcc".into())));
+        for (op, arg) in [
+            ("art", "-1"),
+            ("art", ""),
+            ("icon", "../x"),
+            ("icon", ""),
+            ("file", "1"),
+        ] {
+            assert_eq!(p(op, arg), None, "{op} {arg}");
+        }
+        assert_eq!(parse(r#"{"t":"pic","id":4,"op":"art"}"#), None);
+    }
+
+    #[test]
     fn refuses_malformed_messages() {
         let long_arg = format!(
             r#"{{"t":"cmd","id":1,"op":"volume","arg":"{}"}}"#,
@@ -436,7 +484,7 @@ mod tests {
     fn builds_server_messages() {
         assert_eq!(
             welcome("Desk \"PC\""),
-            r#"{"t":"welcome","v":9,"pc":"Desk \"PC\""}"#
+            r#"{"t":"welcome","v":10,"pc":"Desk \"PC\""}"#
         );
         assert_eq!(
             state(Tab::Apps, "null"),

@@ -4,15 +4,18 @@
 #   G3: one WebSocket client connected: working set <= 45 MB; after the Deck goes off the port
 #       refuses connections, Pilox's own threads are back to the baseline and private bytes
 #       within 1 MB of it.
-#   G4: a wrong token, `..` in a path, percent-encoding, an absolute path or an absolute-form
-#       target are refused; an upload named with a path is refused and writes nothing; an
-#       upload over the cap is refused before its body; a good upload lands intact.
+#   Everything but the page itself goes through sealed connections (sealed.ps1).
+#   G4: `..` in a path, percent-encoding, an absolute path, an absolute-form target, another Host
+#       name, another site's page and every method but GET are refused; an unknown phone and a wrong key
+#       open nothing; an upload named with a path is refused and writes nothing; an upload over the
+#       cap is refused before its body; a good upload lands intact.
 #   S (Step 9b; on Pilox Remote's socket since Remote Phase 5): Home's state comes once Home is
 #       open and carries none of the classic Deck's keys; media commands are acked 200 (a
 #       scripted run logs them instead of touching the owner's media), bad arguments 400, a
-#       power action's first tap 202 (never a second), the classic Deck's own actions 404;
-#       /art answers with its Cache-Control; a socket that closes gives its thread and handles
-#       back; the classic page, its event stream, /info and every POST /api/* answer 404.
+#       power action's first tap 202 (never a second), the classic Deck's own actions 404; a
+#       cover nobody has comes back empty; a socket that closes gives its thread and handles back.
+#   P   The PIN gives a phone a key of its own; five wrong ones lock pairing and replace the PIN; a removed
+#       phone is cut off and told, and the other one stays.
 #       S4 and M4 compare settled handle counts (Get-SettledHandles: the lowest of 3 samples 0.5 s
 #       apart, owner-approved 2026-12-14), same limits: Windows' short-lived handles stop flipping them.
 #       M4 and R10 run five cycles and compare the lower of cycles 4 and 5 with their baseline cycle
@@ -108,11 +111,12 @@ param([switch]$Shots)
 . (Join-Path $PSScriptRoot 'native.ps1')
 . (Join-Path $PSScriptRoot 'screen.ps1')
 . (Join-Path $PSScriptRoot 'handles.ps1')
+. (Join-Path $PSScriptRoot 'sealed.ps1')
 
 $fail = $false
 $invalid = $false
 # Pilox Remote's protocol version (proto::VERSION).
-$RemoteV = 9
+$RemoteV = 10
 $HelloMsg = '{"t":"hello","v":' + $RemoteV + '}'
 function Fail([string]$msg) { Write-Host "FAIL: $msg"; $script:fail = $true }
 function Get-PiloxLog($proc) {
@@ -224,46 +228,19 @@ function Send-RawText([int]$Port, [string]$Head, [string]$Body = '') {
     } catch { return '' } finally { $c.Close() }
 }
 
-# A POST to /<token>/api/<path>: the classic Deck's control route, gone since Remote Phase 5
-# (every one answers 404).
-function Send-Post([int]$Port, [string]$Token, [string]$Path, [string]$Body = '') {
-    $b = [System.Text.Encoding]::ASCII.GetBytes($Body)
-    return Send-Raw $Port "POST /$Token/api/$Path HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nContent-Type: text/plain`r`nContent-Length: $($b.Length)`r`n`r`n" $b
-}
-
-# One multipart body of several files: $Parts is a list of @(name, bytes).
-function Get-MultipartMany([string]$Boundary, $Parts) {
-    $ms = New-Object System.IO.MemoryStream
-    $enc = [System.Text.Encoding]::UTF8
-    foreach ($pt in $Parts) {
-        $h = $enc.GetBytes("--$Boundary`r`nContent-Disposition: form-data; name=`"file`"; filename=`"$($pt[0])`"`r`nContent-Type: application/octet-stream`r`n`r`n")
-        $ms.Write($h, 0, $h.Length); $ms.Write($pt[1], 0, $pt[1].Length)
-        $t = $enc.GetBytes("`r`n")
-        $ms.Write($t, 0, $t.Length)
-    }
-    $e = $enc.GetBytes("--$Boundary--`r`n")
-    $ms.Write($e, 0, $e.Length)
-    return $ms.ToArray()
-}
-# POSTs a multipart body to /upload; returns @{ status; json } (json $null unless 200).
-function Send-Upload([int]$Port, [string]$Token, [string]$Boundary, [byte[]]$Body) {
-    $c = New-Object System.Net.Sockets.TcpClient
+# Sends one file as the page does; returns @{ status; name } (the name it was saved under).
+function Send-Upload([int]$Port, [string]$Phone, [string]$Name, [byte[]]$Data) {
+    $c = Open-Sealed $Port $Phone (ConvertTo-Json -Compress ([ordered]@{ open = 'upload'; name = $Name; size = $Data.Length }))
     try {
-        $c.Connect('127.0.0.1', $Port)
-        $c.ReceiveTimeout = 10000
-        $s = $c.GetStream()
-        $hd = [System.Text.Encoding]::ASCII.GetBytes("POST /$Token/upload HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nContent-Type: multipart/form-data; boundary=$Boundary`r`nContent-Length: $($Body.Length)`r`n`r`n")
-        $s.Write($hd, 0, $hd.Length)
-        $s.Write($Body, 0, $Body.Length)
-        $ms = New-Object System.IO.MemoryStream
-        $buf = New-Object byte[] 8192
-        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) { $ms.Write($buf, 0, $n) }
-        $text = [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
-        $st = if ($text -match '^HTTP/1\.1 (\d{3})') { [int]$Matches[1] } else { 0 }
-        $js = $null
-        if ($st -eq 200) { try { $js = ($text -split "`r`n`r`n", 2)[1] | ConvertFrom-Json } catch { } }
-        return @{ status = $st; json = $js }
-    } catch { return @{ status = -1; json = $null } } finally { $c.Close() }
+        if ($c.Code -ne 200) { return @{ status = $c.Code; name = '' } }
+        for ($i = 0; $i -lt $Data.Length; $i += 65536) {
+            $piece = New-Object byte[] ([math]::Min(65536, $Data.Length - $i))
+            [Array]::Copy($Data, $i, $piece, 0, $piece.Length)
+            $c.Send($piece, 1)
+        }
+        $x = Receive-Remote $c 10000
+        return @{ status = [int]$x.code; name = [string]$x.name }
+    } finally { $c.Close() }
 }
 # A Transfer `cmd`: its ack (code 0 when none came; text for a Pull).
 function Send-TransferCmd($m, [int]$Id, [string]$Op, [string]$Arg = $null, [int]$TimeoutMs = 4000) {
@@ -279,33 +256,11 @@ function Send-TransferCmd($m, [int]$Id, [string]$Op, [string]$Arg = $null, [int]
     return [pscustomobject]@{ code = 0; text = $null }
 }
 
-function Get-Multipart([string]$Boundary, [string]$FileName, [byte[]]$Data) {
-    $ms = New-Object System.IO.MemoryStream
-    $enc = [System.Text.Encoding]::UTF8
-    $h = $enc.GetBytes("--$Boundary`r`nContent-Disposition: form-data; name=`"file`"; filename=`"$FileName`"`r`nContent-Type: application/octet-stream`r`n`r`n")
-    $ms.Write($h, 0, $h.Length); $ms.Write($Data, 0, $Data.Length)
-    $t = $enc.GetBytes("`r`n--$Boundary--`r`n")
-    $ms.Write($t, 0, $t.Length)
-    return $ms.ToArray()
-}
-
 # Screen mirroring (Step 9c): a viewer that only acknowledges frames and asks for a size.
-function Open-Mirror([int]$Port, [string]$Token) {
-    $m = New-Object System.Net.WebSockets.ClientWebSocket
-    $m.Options.SetRequestHeader('Origin', "http://127.0.0.1:$Port")
-    try { [void]$m.ConnectAsync([Uri]"ws://127.0.0.1:$Port/$Token/ws/mirror", [Threading.CancellationToken]::None).Wait(5000) } catch { }
-    return $m
-}
-# Remote Phase 3: the trackpad socket (5-byte binary frames) and one binary send.
-function Open-Pad([int]$Port, [string]$Token) {
-    $m = New-Object System.Net.WebSockets.ClientWebSocket
-    $m.Options.SetRequestHeader('Origin', "http://127.0.0.1:$Port")
-    try { [void]$m.ConnectAsync([Uri]"ws://127.0.0.1:$Port/$Token/ws", [Threading.CancellationToken]::None).Wait(5000) } catch { }
-    return $m
-}
-function Send-Bin($m, [byte[]]$Bytes) {
-    if ($m.State -eq 'Open') { [void]$m.SendAsync((New-Object System.ArraySegment[byte] (, $Bytes)), 'Binary', $true, [Threading.CancellationToken]::None).Wait(2000) }
-}
+function Open-Mirror([int]$Port, [string]$Phone) { return Open-Sealed $Port $Phone '{"open":"mirror"}' }
+# Remote Phase 3: the trackpad (5-byte binary frames) and one binary send.
+function Open-Pad([int]$Port, [string]$Phone) { return Open-Sealed $Port $Phone '{"open":"pad"}' }
+function Send-Bin($m, [byte[]]$Bytes) { $m.Send($Bytes, 1) }
 # The system's last input time and the cursor position: any input (a person, or SendInput)
 # changes the first.
 Add-Type @"
@@ -323,55 +278,22 @@ public static class PiloxInput {
 # One whole binary message, or $null (closed, or nothing within the timeout: the socket is
 # then aborted, so only the last read of a session may time out).
 function Receive-Frame($m, [int]$TimeoutMs) {
-    if ($m.State -ne 'Open') { return $null }
-    $ms = New-Object System.IO.MemoryStream
-    $buf = New-Object byte[] 262144
-    $cts = New-Object System.Threading.CancellationTokenSource $TimeoutMs
-    do {
-        $t = $m.ReceiveAsync((New-Object System.ArraySegment[byte] (, $buf)), $cts.Token)
-        try { $t.Wait() } catch { return $null }
-        $r = $t.Result
-        if ($r.MessageType -eq 'Close') { return $null }
-        $ms.Write($buf, 0, $r.Count)
-    } until ($r.EndOfMessage)
-    return , $ms.ToArray()
+    $kind = 0
+    return , $m.Receive($TimeoutMs, [ref]$kind)
 }
-function Send-Ack($m) {
-    if ($m.State -eq 'Open') { [void]$m.SendAsync((New-Object System.ArraySegment[byte] (, [byte[]]@(1))), 'Binary', $true, [Threading.CancellationToken]::None).Wait(2000) }
-}
-function Send-Text($m, [string]$Text) {
-    $b = [System.Text.Encoding]::UTF8.GetBytes($Text)
-    if ($m.State -eq 'Open') { [void]$m.SendAsync((New-Object System.ArraySegment[byte] (, $b)), 'Text', $true, [Threading.CancellationToken]::None).Wait(2000) }
-}
+function Send-Ack($m) { $m.Send([byte[]]@(1), 1) }
+function Send-Text($m, [string]$Text) { $m.Send([System.Text.Encoding]::UTF8.GetBytes($Text), 0) }
 # The phone speaker (Step 9c-audio): a listener that never sends anything.
-function Open-Audio([int]$Port, [string]$Token) {
-    $m = New-Object System.Net.WebSockets.ClientWebSocket
-    $m.Options.SetRequestHeader('Origin', "http://127.0.0.1:$Port")
-    try { [void]$m.ConnectAsync([Uri]"ws://127.0.0.1:$Port/$Token/ws/audio", [Threading.CancellationToken]::None).Wait(5000) } catch { }
-    return $m
-}
-# The first message of an audio session as text, or $null (closed, binary, or nothing in time).
+function Open-Audio([int]$Port, [string]$Phone) { return Open-Sealed $Port $Phone '{"open":"audio"}' }
+# The next message as text, or $null (closed, binary, or nothing in time).
 function Receive-Header($m, [int]$TimeoutMs) {
-    if ($m.State -ne 'Open') { return $null }
-    $ms = New-Object System.IO.MemoryStream
-    $buf = New-Object byte[] 4096
-    $cts = New-Object System.Threading.CancellationTokenSource $TimeoutMs
-    do {
-        $t = $m.ReceiveAsync((New-Object System.ArraySegment[byte] (, $buf)), $cts.Token)
-        try { $t.Wait() } catch { return $null }
-        $r = $t.Result
-        if ($r.MessageType -ne 'Text') { return $null }
-        $ms.Write($buf, 0, $r.Count)
-    } until ($r.EndOfMessage)
-    return [System.Text.Encoding]::UTF8.GetString($ms.ToArray())
+    $kind = 0
+    $b = $m.Receive($TimeoutMs, [ref]$kind)
+    if ($null -eq $b -or $kind -ne 0) { return $null }
+    return [System.Text.Encoding]::UTF8.GetString($b)
 }
 # Pilox Remote (Remote Phase 1): the phone app's socket; JSON text messages both ways.
-function Open-Remote([int]$Port, [string]$Token) {
-    $m = New-Object System.Net.WebSockets.ClientWebSocket
-    $m.Options.SetRequestHeader('Origin', "http://127.0.0.1:$Port")
-    try { [void]$m.ConnectAsync([Uri]"ws://127.0.0.1:$Port/$Token/ws/remote", [Threading.CancellationToken]::None).Wait(5000) } catch { }
-    return $m
-}
+function Open-Remote([int]$Port, [string]$Phone) { return Open-Sealed $Port $Phone '{"open":"remote"}' }
 # The next Remote message as an object, or $null (closed, or nothing in time).
 function Receive-Remote($m, [int]$TimeoutMs = 3000) {
     $t = Receive-Header $m $TimeoutMs
@@ -397,38 +319,31 @@ function Sync-Remote($m) {
     Send-Text $m '{"t":"ping"}'
     return @(Read-RemoteUntil $m 'pong')
 }
-# GET /<token>/file/<id>: the status, the response head and the body's bytes.
-function Get-Download([int]$Port, [string]$Token, [string]$Id) {
-    $c = New-Object System.Net.Sockets.TcpClient
+# An offered file by its id: the status, its name and the bytes.
+function Get-Download([int]$Port, [string]$Phone, [string]$Id) {
+    $c = Open-Sealed $Port $Phone ('{"open":"file","id":' + $Id + '}')
     try {
-        $c.Connect('127.0.0.1', $Port)
-        $c.ReceiveTimeout = 5000
-        $s = $c.GetStream()
-        $b = [System.Text.Encoding]::ASCII.GetBytes("GET /$Token/file/$Id HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`n`r`n")
-        $s.Write($b, 0, $b.Length)
+        if ($c.Code -ne 200) { return @{ status = $c.Code; name = ''; body = (New-Object byte[] 0) } }
+        $first = $c.First | ConvertFrom-Json
         $ms = New-Object System.IO.MemoryStream
-        $buf = New-Object byte[] 65536
-        $headEnd = -1; $len = 0; $head = ''
-        while ($true) {
-            $n = $s.Read($buf, 0, $buf.Length)
-            if ($n -le 0) { break }
-            $ms.Write($buf, 0, $n)
-            if ($headEnd -lt 0) {
-                # One char per byte, so the index is the byte offset.
-                $txt = [System.Text.Encoding]::ASCII.GetString($ms.ToArray())
-                $headEnd = $txt.IndexOf("`r`n`r`n")
-                if ($headEnd -ge 0) {
-                    $head = $txt.Substring(0, $headEnd)
-                    if ($head -match '(?im)^Content-Length:\s*(\d+)') { $len = [long]$Matches[1] }
-                }
-            }
-            if ($headEnd -ge 0 -and $ms.Length -ge $headEnd + 4 + $len) { break }
+        while ($ms.Length -lt $first.bytes) {
+            $b = Receive-Frame $c 5000
+            if ($null -eq $b) { break }
+            $ms.Write($b, 0, $b.Length)
         }
-        $status = if ($head -match '^HTTP/1\.1 (\d{3})') { [int]$Matches[1] } else { 0 }
-        $body = New-Object byte[] $len
-        if ($headEnd -ge 0 -and $len -gt 0) { [Array]::Copy($ms.ToArray(), $headEnd + 4, $body, 0, $len) }
-        return @{ status = $status; head = $head; body = $body }
-    } catch { return @{ status = -1; head = ''; body = (New-Object byte[] 0) } } finally { $c.Close() }
+        return @{ status = 200; name = [string]$first.name; body = $ms.ToArray() }
+    } finally { $c.Close() }
+}
+# A picture over the Remote socket: its bytes (none when the PC has no such picture).
+function Get-Picture($m, [int]$Id, [string]$Op, [string]$Arg) {
+    Send-Text $m ('{"t":"pic","id":' + $Id + ',"op":"' + $Op + '","arg":"' + $Arg + '"}')
+    foreach ($i in 1..20) {
+        $kind = 0
+        $b = $m.Receive(3000, [ref]$kind)
+        if ($null -eq $b) { return $null }
+        if ($kind -eq 1 -and [BitConverter]::ToUInt32($b, 0) -eq $Id) { return , [byte[]]@($b | Select-Object -Skip 4) }
+    }
+    return $null
 }
 # The next `state` of tab $Tab (other messages a live PC pushed before it are skipped); $null
 # when none came in time.
@@ -499,28 +414,10 @@ function Get-SamplerChild($proc) {
 function Test-AudioHeader([string]$h) {
     if (-not $h) { return $false }
     try { $j = $h | ConvertFrom-Json } catch { return $false }
-    # Plain /ws/audio (no ?mute=1) must leave the PC's speakers alone.
+    # Without `mute` the PC's speakers are left alone.
     return ($j.sampleRate -gt 0 -and $j.channels -eq 2 -and $j.bits -eq 16 -and $j.pcMuted -eq $false)
 }
-# Closes as a browser does: the Close frame out, then read (and drop) whatever the server still
-# sends until its own Close. Not CloseAsync: Windows PowerShell's CloseAsync throws on a frame
-# already on the wire and aborts the socket, and a server still writing then ends with "send"
-# instead of "closed" (14 of 120 animated mirror cycles, 2026-12-19).
-function Close-Mirror($m) {
-    if ($m.State -eq 'Open') {
-        try {
-            [void]$m.CloseOutputAsync('NormalClosure', 'done', [Threading.CancellationToken]::None).Wait(3000)
-            $buf = New-Object byte[] 65536
-            $cts = New-Object System.Threading.CancellationTokenSource 3000
-            while ($m.State -eq 'CloseSent') {
-                $r = $m.ReceiveAsync((New-Object System.ArraySegment[byte] (, $buf)), $cts.Token)
-                $r.Wait()
-                if ($r.Result.MessageType -eq 'Close') { break }
-            }
-        } catch { }
-    }
-    $m.Dispose()
-}
+function Close-Mirror($m) { $m.Close() }
 # After a disconnect: reaps the finished connection thread (admitting a request joins it), then
 # waits up to 20 s for Pilox's own threads to be back at `$Threads` and private bytes to come back
 # within `$Slack` MB of `$Base` (the GPU driver frees a finished session's memory asynchronously,
@@ -537,11 +434,11 @@ function Get-SettledHandles($proc) {
     }
     return $min
 }
-function Wait-MirrorGone($proc, [int]$Port, [string]$Token, [int]$Threads, [double]$Base, [double]$Slack = 16) {
+function Wait-MirrorGone($proc, [int]$Port, [string]$Phone, [int]$Threads, [double]$Base, [double]$Slack = 16) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     Start-Sleep -Milliseconds 600
     do {
-        [void](Send-Raw $Port "GET /$Token/manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`n`r`n")
+        [void](Send-Raw $Port "GET /manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`n`r`n")
         Start-Sleep -Milliseconds 400
         if ((Get-OwnThreadCount $proc) -eq $Threads -and (Get-PiloxSample $proc).PrivateMB - $Base -le $Slack) { break }
     } while ($sw.ElapsedMilliseconds -lt 20000)
@@ -605,9 +502,9 @@ try {
     $urlFile = Join-Path $script:TestDataDir 'deck-url.txt'
     if (-not (Test-Path $urlFile)) { throw 'the Deck did not start (no deck-url.txt)' }
     $url = (Get-Content $urlFile -Raw).Trim()
-    if ($url -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { throw "unexpected page address shape" }
-    $port = [int]$Matches[1]; $token = $Matches[2]
-    Write-Host "Deck listening on 127.0.0.1:$port (token: 32 hex characters, not printed)"
+    if ($url -notmatch '^http://127\.0\.0\.1:(\d+)/$') { throw "unexpected page address shape" }
+    $port = [int]$Matches[1]; $token = $script:TestPhone
+    Write-Host "Deck listening on 127.0.0.1:$port"
     # Bound to loopback only: the same port on this PC's LAN addresses must refuse a connection
     # (the listener table is not readable from this test shell, so the check is functional).
     $lan = @([System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() |
@@ -625,9 +522,7 @@ try {
     if ($lan.Count -eq 0) { Write-Host 'no LAN address to probe (loopback binding not cross-checked)' }
 
     # One phone: a WebSocket client (it never sends a trackpad frame).
-    $ws = New-Object System.Net.WebSockets.ClientWebSocket
-    $ws.Options.SetRequestHeader('Origin', "http://127.0.0.1:$port")
-    $ws.ConnectAsync([Uri]"ws://127.0.0.1:$port/$token/ws", [Threading.CancellationToken]::None).Wait(5000) | Out-Null
+    $ws = Open-Pad $port $token
     Write-Host "WebSocket state: $($ws.State)"
     if ($ws.State -ne 'Open') { Fail 'G3 the WebSocket client could not connect' }
     & $at 12
@@ -637,26 +532,25 @@ try {
 
     # G4: requests that must be refused, and ones that must work.
     $h = "Host: 127.0.0.1:$port`r`nConnection: close`r`n"
-    $wrong = ('f' * 32)
+    $id, $secret = $token -split ' '
+    $upgrade = "Upgrade: websocket`r`nConnection: Upgrade`r`nSec-WebSocket-Version: 13`r`nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==`r`n"
     $cases = @(
-        @('page with the token', "GET /$token/ HTTP/1.1`r`n$h`r`n", 200),
-        @('manifest with the token', "GET /$token/manifest.webmanifest HTTP/1.1`r`n$h`r`n", 200),
-        @('wrong token', "GET /$wrong/ HTTP/1.1`r`n$h`r`n", 404),
-        @('PIN page without a token', "GET / HTTP/1.1`r`n$h`r`n", 200),
-        @('a route without the token', "GET /manifest.webmanifest HTTP/1.1`r`n$h`r`n", 404),
-        @('pairing by GET', "GET /pair HTTP/1.1`r`n$h`r`n", 404),
-        @('token one character short', "GET /$($token.Substring(1))/ HTTP/1.1`r`n$h`r`n", 404),
-        @('.. in the path', "GET /$token/../$token/ HTTP/1.1`r`n$h`r`n", 400),
-        @('.. after a route', "GET /$token/file/../../win.ini HTTP/1.1`r`n$h`r`n", 400),
-        @('percent-encoded ..', "GET /$token/%2e%2e/x HTTP/1.1`r`n$h`r`n", 400),
+        @('the page', "GET / HTTP/1.1`r`n$h`r`n", 200),
+        @('the PIN page', "GET /pair HTTP/1.1`r`n$h`r`n", 200),
+        @('an address from before phones had keys', "GET /$('f' * 32)/ HTTP/1.1`r`n$h`r`n", 404),
+        @("a phone's id as an address", "GET /$id/ HTTP/1.1`r`n$h`r`n", 404),
+        @('.. in the path', "GET /../pair HTTP/1.1`r`n$h`r`n", 400),
+        @('percent-encoded ..', "GET /%2e%2e/x HTTP/1.1`r`n$h`r`n", 400),
         @('absolute Windows path', "GET /C:/Windows/win.ini HTTP/1.1`r`n$h`r`n", 400),
-        @('backslash path', "GET /$token/file/..\..\x HTTP/1.1`r`n$h`r`n", 400),
-        @('absolute-form target', "GET http://127.0.0.1:$port/$token/ HTTP/1.1`r`n$h`r`n", 400),
-        @('empty segment', "GET //$token/ HTTP/1.1`r`n$h`r`n", 400),
-        @('unshared file id', "GET /$token/file/0 HTTP/1.1`r`n$h`r`n", 404),
-        @('method not allowed', "PUT /$token/upload HTTP/1.1`r`n$h`r`n", 405),
-        @('chunked body', "POST /$token/upload HTTP/1.1`r`n${h}Transfer-Encoding: chunked`r`n`r`n", 501),
-        @('upload over the 1 MB cap', "POST /$token/upload HTTP/1.1`r`n${h}Content-Type: multipart/form-data; boundary=x`r`nContent-Length: 3145728`r`n`r`n", 413)
+        @('backslash path', "GET /file\..\..\x HTTP/1.1`r`n$h`r`n", 400),
+        @('absolute-form target', "GET http://127.0.0.1:$port/ HTTP/1.1`r`n$h`r`n", 400),
+        @('empty segment', "GET //pair HTTP/1.1`r`n$h`r`n", 400),
+        @('a query', "GET /?x=1 HTTP/1.1`r`n$h`r`n", 400),
+        @('another name for this PC', "GET / HTTP/1.1`r`nHost: evil.example:$port`r`n`r`n", 400),
+        @("another site's page", "GET /ws HTTP/1.1`r`n${h}Origin: http://evil.example`r`n$upgrade`r`n", 400),
+        @('the connection without a WebSocket', "GET /ws HTTP/1.1`r`n$h`r`n", 400),
+        @('PUT', "PUT / HTTP/1.1`r`n$h`r`n", 405),
+        @('POST', "POST /pair HTTP/1.1`r`n${h}Content-Length: 6`r`n`r`n482913", 405)
     )
     foreach ($c in $cases) {
         $got = Send-Raw $port $c[1]
@@ -667,14 +561,25 @@ try {
     $uploads = Join-Path $script:TestDataDir 'uploads'
     $data = New-Object byte[] 70000
     (New-Object System.Random 7).NextBytes($data)
-    $bnd = '----PiloxGate7MA4YWxkTrZu0gW'
-    foreach ($u in @(@('path in the name', '..\\evil.txt', 400), @('device name', 'CON.txt', 400), @('good upload', 'gate photo.jpg', 200))) {
-        $body = Get-Multipart $bnd $u[1] $data
-        $head = "POST /$token/upload HTTP/1.1`r`n${h}Content-Type: multipart/form-data; boundary=$bnd`r`nContent-Length: $($body.Length)`r`n`r`n"
-        $got = Send-Raw $port $head $body
+    # Sealed connections: another phone, this one with another key, and what only a paired one may do.
+    foreach ($w in @(@('an unknown phone', ('0' * 15 + '1 ' + $secret)), @('a wrong key', ($id + ' ' + 'f' * 64)))) {
+        foreach ($o in 'remote', 'pad', 'mirror', 'audio') {
+            $got = Get-Refusal $port $w[1] ('{"open":"' + $o + '"}')
+            Write-Host "G4 $($w[0]) opens ${o}: $got (want 401)"
+            if ($got -ne 401) { Fail "G4 $($w[0]) got $got for $o" }
+        }
+    }
+    $got = Get-Refusal $port '' '{"open":"remote"}'
+    Write-Host "G4 somebody who only wants to pair opens remote: $got (want 400)"
+    if ($got -ne 400) { Fail "G4 an unpaired phone got $got" }
+    foreach ($u in @(@('path in the name', '..\evil.txt', 400), @('device name', 'CON.txt', 400), @('good upload', 'gate photo.jpg', 200))) {
+        $got = (Send-Upload $port $token $u[1] $data).status
         Write-Host ("G4 upload {0}: {1} (want {2})" -f $u[0], $got, $u[2])
         if ($got -ne $u[2]) { Fail "G4 upload $($u[0]) answered $got, want $($u[2])" }
     }
+    $got = Get-Refusal $port $token '{"open":"upload","name":"big.bin","size":3145728}'
+    Write-Host "G4 upload over the 1 MB cap: $got (want 413)"
+    if ($got -ne 413) { Fail "G4 an upload over the cap answered $got" }
     $files = @(Get-ChildItem $uploads -File -ErrorAction SilentlyContinue)
     Write-Host ("uploads folder: {0} file(s): {1}" -f $files.Count, (($files | ForEach-Object { $_.Name }) -join ', '))
     if ($files.Count -ne 1 -or $files[0].Name -ne 'gate photo.jpg') { Fail 'G4 the uploads folder does not hold exactly the good upload' }
@@ -716,35 +621,15 @@ try {
         Write-Host ("S2 cmd {0}: {1} (want {2})" -f $c[0], $r.code, $c[3])
         if ($r.code -ne $c[3]) { Fail "S2 $($c[0]) answered $($r.code), want $($c[3])" }
     }
-    $wrongWs = Send-Raw $port "GET /$wrong/ws/remote HTTP/1.1`r`n$h`r`n"
-    Write-Host "S2 the socket with a wrong token: $wrongWs (want 404)"
-    if ($wrongWs -ne 404) { Fail 'S2 a wrong token reached the Remote socket' }
-    $retired = @(
-        @('classic page', "GET /$token/classic HTTP/1.1`r`n$h`r`n"),
-        @('event stream', "GET /$token/events HTTP/1.1`r`n$h`r`n"),
-        @('info', "GET /$token/info HTTP/1.1`r`n$h`r`n"),
-        @('POST media/next', "POST /$token/api/media/next HTTP/1.1`r`n${h}Content-Length: 0`r`n`r`n"),
-        @('POST power/lock', "POST /$token/api/power/lock HTTP/1.1`r`n${h}Content-Length: 0`r`n`r`n")
-    )
-    foreach ($c in $retired) {
-        $got = Send-Raw $port $c[1]
-        Write-Host ("S5 retired {0}: {1} (want 404)" -f $c[0], $got)
-        if ($got -ne 404) { Fail "S5 the retired $($c[0]) answered $got" }
-    }
-    $art = Send-RawText $port "GET /$token/art?v=1 HTTP/1.1`r`n$h`r`n"
-    $artStatus = if ($art -match '^HTTP/1\.1 (\d{3})') { [int]$Matches[1] } else { 0 }
-    $artCache = if ($art -match "Cache-Control: ([^`r]*)") { $Matches[1] } else { '' }
-    Write-Host ("S3 /art?v=1: {0}, Cache-Control: {1}" -f $artStatus, $artCache)
-    if (-not (($artStatus -eq 404 -and $artCache -eq 'no-store') -or ($artStatus -eq 200 -and $artCache -eq 'private, max-age=31536000, immutable'))) { Fail 'S3 the art route answered with the wrong status or Cache-Control' }
-    $artBad = Send-Raw $port "GET /$token/art?x=1 HTTP/1.1`r`n$h`r`n"
-    Write-Host "S3 /art with another query: $artBad (want 400)"
-    if ($artBad -ne 400) { Fail 'S3 the art route took another query' }
+    # A picture nobody has: an empty answer, and the socket stays.
+    $pic = Get-Picture $sr 900 'art' '999999'
+    Write-Host ("S3 a cover of another generation: {0} bytes (want 0)" -f $(if ($null -eq $pic) { 'no answer,' } else { $pic.Length }))
+    if ($null -eq $pic -or $pic.Length -ne 0) { Fail 'S3 the picture answer' }
     $null = Sync-Remote $sr
-    $sr.CloseAsync('NormalClosure', 'done', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
-    $sr.Dispose(); $sr = $null
+    $sr.Close(); $sr = $null
     Start-Sleep -Milliseconds 600
     # A finished connection's thread handle is released when the next connection is admitted.
-    [void](Send-Raw $port "GET /$token/manifest.webmanifest HTTP/1.1`r`n$h`r`n")
+    [void](Send-Raw $port "GET /manifest.webmanifest HTTP/1.1`r`n$h`r`n")
     Start-Sleep -Milliseconds 300
     $thrAfter = Get-OwnThreadCount $p; $hAfter = Get-SettledHandles $p
     Write-Host ("S4 socket clean-up: pilox threads {0} before, {1} open, {2} after close; settled handles {3} before, {4} after" -f $thrBefore, $thrOpen, $thrAfter, $hBefore, $hAfter)
@@ -752,54 +637,46 @@ try {
     if ($thrAfter -gt $thrBefore) { Fail 'S4 the socket thread outlived its phone' }
     if ($hAfter -gt $hBefore + 2) { Fail "S4 handles grew by $($hAfter - $hBefore) after the socket closed" }
 
-    # Step 9a: the PIN (read from the test profile's deck.key, never printed) trades for the
-    # page address; five wrong PINs lock pairing (429) and replace the PIN; the token stays.
+    # Pairing: the PIN trades for a key of the phone's own; five wrong PINs lock it (429) and replace the
+    # PIN; the phones that are paired stay.
     $keyFile = Join-Path $script:TestDataDir 'deck.key'
-    $key = if (Test-Path $keyFile) { Get-Content $keyFile -Raw | ConvertFrom-Json } else { $null }
-    if (-not $key) { Fail 'P1 no deck.key in the test profile' }
-    else {
-        if ($key.token -ne $token) { Fail 'P1 deck.key holds another token than the page address' }
-        $pin = [string]$key.pin
-        function Send-Pin([string]$digits) {
-            $b = [System.Text.Encoding]::ASCII.GetBytes($digits)
-            return Send-Raw $port "POST /pair HTTP/1.1`r`n${h}Content-Type: text/plain`r`nContent-Length: $($b.Length)`r`n`r`n" $b
-        }
-        $bad = if ($pin -eq '000000') { '111111' } else { '000000' }
-        $pairs = @(, @('good PIN', $pin, 200))
-        for ($i = 1; $i -le 4; $i++) { $pairs += , @("wrong PIN $i", $bad, 401) }
-        $pairs += , @('wrong PIN 5 (locks)', $bad, 429)
-        $pairs += , @('good PIN while locked', $pin, 429)
-        foreach ($c in $pairs) {
-            $got = Send-Pin $c[1]
-            Write-Host ("P1 pair {0}: {1} (want {2})" -f $c[0], $got, $c[2])
-            if ($got -ne $c[2]) { Fail "P1 pair $($c[0]) answered $got, want $($c[2])" }
-        }
-        $key2 = Get-Content $keyFile -Raw | ConvertFrom-Json
-        $rotated = ($key2.pin -ne $pin) -and ($key2.pin -match '^\d{6}$')
-        Write-Host "P1 after the lockout: PIN replaced: $rotated; token kept: $($key2.token -eq $token)"
-        if (-not $rotated) { Fail 'P1 the PIN was not replaced after the lockout' }
-        if ($key2.token -ne $token) { Fail 'P1 the token changed with the PIN' }
+    $key = Get-Content $keyFile -Raw | ConvertFrom-Json
+    $pin = [string]$key.pin
+    $bad = if ($pin -eq '000000') { '111111' } else { '000000' }
+    $new = Send-Pairing $port $pin
+    $opens = Get-Refusal $port $new.phone '{"open":"remote"}'
+    Write-Host "P1 the right PIN: $($new.code) (want 200); its own key opens the remote: $opens (want 200); the same as the first phone's: $($new.phone -eq $token)"
+    if ($new.code -ne 200 -or $opens -ne 200 -or $new.phone -eq $token) { Fail 'P1 pairing' }
+    $pairs = @()
+    for ($i = 1; $i -le 4; $i++) { $pairs += , @("wrong PIN $i", $bad, 401) }
+    $pairs += , @('wrong PIN 5 (locks)', $bad, 429)
+    $pairs += , @('good PIN while locked', $pin, 429)
+    foreach ($c in $pairs) {
+        $got = (Send-Pairing $port $c[1]).code
+        Write-Host ("P1 pair {0}: {1} (want {2})" -f $c[0], $got, $c[2])
+        if ($got -ne $c[2]) { Fail "P1 pair $($c[0]) answered $got, want $($c[2])" }
     }
+    $key2 = Get-Content $keyFile -Raw | ConvertFrom-Json
+    $rotated = ($key2.pin -ne $pin) -and ($key2.pin -match '^\d{6}$')
+    Write-Host "P1 after the lockout: PIN replaced: $rotated; phones kept: $(@($key2.phones).Count) (want 2)"
+    if (-not $rotated -or @($key2.phones).Count -ne 2) { Fail 'P1 the PIN or the phones after the lockout' }
 
-    # Remote Phase 1. R1: the Pilox Remote shell and its files exist only behind the token,
-    # and revalidate with 304. R2: the socket answers
+    # Remote Phase 1. R1: the Pilox Remote shell and its files, which revalidate with 304. R2: the socket answers
     # hello, sends a tab's state only after the phone opens that tab, answers ping and refuses
     # an unknown command. R3: three sockets opened and closed give their threads and handles
-    # back. R4 (after the demo's Regenerate at 30 s): the open socket is told `bye unpaired`.
-    $shell = Send-RawText $port "GET /$token/ HTTP/1.1`r`n$h`r`n"
+    # back. R4 (the demo removes this phone at 30 s): the open socket is told `bye unpaired`.
+    $shell = Send-RawText $port "GET / HTTP/1.1`r`n$h`r`n"
     $etag = if ($shell -match '(?m)^ETag: (".+")\r?$') { $Matches[1] } else { '' }
     $okShell = ($shell -match '^HTTP/1\.1 200') -and ($shell -match "manifest-src 'self'") -and ($shell -match '<title>Pilox Remote</title>')
-    $fresh = Send-Raw $port "GET /$token/ HTTP/1.1`r`n${h}If-None-Match: $etag`r`n`r`n"
+    $fresh = Send-Raw $port "GET / HTTP/1.1`r`n${h}If-None-Match: $etag`r`n`r`n"
     $files = @{}
-    foreach ($f in 'manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png') {
-        $files[$f] = Send-Raw $port "GET /$token/$f HTTP/1.1`r`n$h`r`n"
+    foreach ($f in 'pair', 'seal.js', 'manifest.webmanifest', 'sw.js', 'icon-192.png', 'icon-512.png') {
+        $files[$f] = Send-Raw $port "GET /$f HTTP/1.1`r`n$h`r`n"
     }
-    $bare = Send-Raw $port "GET /manifest.webmanifest HTTP/1.1`r`n$h`r`n"
-    Write-Host ("R1 shell 200 with its policy: {0}; 304 when current: {1}; files {2}; manifest without the token: {3} (want 404)" -f $okShell, $fresh, (($files.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '), $bare)
+    Write-Host ("R1 shell 200 with its policy: {0}; 304 when current: {1}; files {2}" -f $okShell, $fresh, (($files.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
     if (-not $okShell) { Fail 'R1 the Remote shell is missing or lacks its policy' }
     if ($fresh -ne 304) { Fail "R1 a current shell answered $fresh, want 304" }
     foreach ($kv in $files.GetEnumerator()) { if ($kv.Value -ne 200) { Fail "R1 /$($kv.Name) answered $($kv.Value)" } }
-    if ($bare -ne 404) { Fail "R1 the manifest without the token answered $bare" }
 
     Start-Sleep -Milliseconds 300
     $thrR0 = Get-OwnThreadCount $p; $hR0 = (Get-PiloxSample $p).Handles
@@ -829,8 +706,7 @@ try {
         Send-Text $c $HelloMsg
         $w = Receive-Remote $c
         if (-not ($w -and $w.t -eq 'welcome')) { Fail "R3 cycle $i got no welcome" }
-        $c.CloseAsync('NormalClosure', 'bye', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
-        $c.Dispose()
+        $c.Close()
         Start-Sleep -Milliseconds 400
         $cyc += , @((Get-OwnThreadCount $p), (Get-PiloxSample $p).Handles)
     }
@@ -840,30 +716,27 @@ try {
 
     if ($Shots) { & $at 25; Save-IslandShot 'deck_tab' }
     & $at 28
-    $ws.CloseAsync('NormalClosure', 'done', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
-    $ws.Dispose(); $ws = $null
     # A phone on Home also gets the CPU pill's `cpu` every 2 s (Remote Phase 5B): skip them.
     $bye = @(Read-RemoteUntil $rem 'bye' 4000) | Select-Object -Last 1
     $okBye = $bye -and $bye.t -eq 'bye' -and $bye.reason -eq 'unpaired'
-    Write-Host ("R4 after Regenerate the open Remote socket is told: {0} (want bye unpaired)" -f $(if ($bye) { "$($bye.t) $($bye.reason)" } else { 'nothing' }))
-    if (-not $okBye) { Fail 'R4 Regenerate did not tell the Remote socket it is unpaired' }
+    Write-Host ("R4 after its phone was removed the open Remote socket is told: {0} (want bye unpaired)" -f $(if ($bye) { "$($bye.t) $($bye.reason)" } else { 'nothing' }))
+    if (-not $okBye) { Fail 'R4 a removed phone was not told' }
     $rem.Dispose(); $rem = $null
-    # The demo presses Regenerate at 30 s: the old token is refused at once, the new one works.
+    # Its trackpad connection was cut off with it; its key opens nothing, the other phone's still does.
+    $kind = 0
+    $cut = $null -eq $ws.Receive(2000, [ref]$kind)
+    $ws.Dispose(); $ws = $null
     & $at 31
-    $url2 = (Get-Content $urlFile -Raw).Trim()
-    $token2 = if ($url2 -match '/([0-9a-f]{32})/$') { $Matches[1] } else { '' }
-    $oldGet = Send-Raw $port "GET /$token/manifest.webmanifest HTTP/1.1`r`n$h`r`n"
-    $newGet = Send-Raw $port "GET /$token2/manifest.webmanifest HTTP/1.1`r`n$h`r`n"
+    $gone = Get-Refusal $port $token '{"open":"remote"}'
+    $other = Get-Refusal $port $new.phone '{"open":"remote"}'
     $key3 = Get-Content $keyFile -Raw | ConvertFrom-Json
-    Write-Host ("P2 after Regenerate: new token differs: {0}; old token {1} (want 404); new token {2} (want 200); deck.key updated: {3}" -f ($token2 -and $token2 -ne $token), $oldGet, $newGet, ($key3.token -eq $token2))
-    if (-not $token2 -or $token2 -eq $token) { Fail 'P2 Regenerate did not change the token' }
-    if ($oldGet -ne 404) { Fail "P2 the old token answered $oldGet after Regenerate" }
-    if ($newGet -ne 200) { Fail "P2 the new token answered $newGet" }
-    if ($key3.token -ne $token2 -or $key3.pin -eq $key2.pin) { Fail 'P2 deck.key was not rotated (token and PIN)' }
+    Write-Host "P2 the removed phone: trackpad cut off $cut, its key $gone (want 401); the other phone $other (want 200); phones left $(@($key3.phones).Count)"
+    if (-not $cut -or $gone -ne 401) { Fail 'P2 a removed phone still gets in' }
+    if ($other -ne 200 -or @($key3.phones).Count -ne 1) { Fail 'P2 removing one phone touched another' }
     # The demo turns the Deck off at 32 s.
     & $at 37
     $own2 = Get-OwnThreadCount $p; $s2 = Get-PiloxSample $p
-    $refused = (Send-Raw $port "GET /$token/ HTTP/1.1`r`n$h`r`n") -eq -1
+    $refused = (Send-Raw $port "GET / HTTP/1.1`r`n$h`r`n") -eq -1
     Write-Host ("G3 after off @37s: port refuses connections: {0}; pilox threads {1} (baseline {2}); private {3} MB (baseline {4}); handles {5} (baseline {6})" -f $refused, $own2, $own0, $s2.PrivateMB, $s0.PrivateMB, $s2.Handles, $s0.Handles)
     if (-not $refused) { Fail 'G3 the port still accepts connections after the Deck went off' }
     if ($own2 -ne $own0) { Fail "G3 Pilox threads $own2 after off, baseline $own0" }
@@ -871,13 +744,13 @@ try {
     if (Test-Path $urlFile) { Fail 'the page address file outlived the Deck' }
     if (-not $p.WaitForExit(15000)) { Fail 'the demo did not exit' }
     $log = Get-PiloxLog $p
-    foreach ($w in 'deck: listening port=', 'deck: phone connected', 'deck: upload files=1', 'deck: phone disconnected', 'deck: stopped') {
+    foreach ($w in 'deck: listening port=', 'deck: phone connected', 'deck: upload bytes=70000', 'deck: phone disconnected', 'deck: stopped') {
         $hit = @($log | Where-Object { $_ -like "*$w*" })
         if ($hit.Count -eq 0) { Fail "log has no '$w'" } else { Write-Host "log: $($hit[0])" }
     }
-    if (@($log | Where-Object { $_ -match $token -or ($token2 -and $_ -match $token2) -or $_ -match 'gate photo' -or $_ -match 'evil' }).Count -gt 0) { Fail 'the token or a file name is in the log' }
+    if (@($log | Where-Object { $_ -match $secret -or $_ -match $id -or $_ -match $new.phone.Split(' ')[1] -or $_ -match 'gate photo' -or $_ -match 'evil' }).Count -gt 0) { Fail 'a phone''s key or a file name is in the log' }
     if ($key -and @($log | Where-Object { $_ -match "\b$($key.pin)\b" -or ($key3 -and $_ -match "\b$($key3.pin)\b") }).Count -gt 0) { Fail 'a PIN is in the log' }
-    foreach ($w in 'deck: pairing locked, new PIN', 'deck: key regenerated') {
+    foreach ($w in 'deck: pairing locked, new PIN', 'deck: phone removed') {
         $hit = @($log | Where-Object { $_ -like "*$w*" })
         if ($hit.Count -eq 0) { Fail "log has no '$w'" } else { Write-Host "log: $($hit[0])" }
     }
@@ -899,8 +772,8 @@ try {
         $on = 8 + 8 * $k
         & $at ($on + 1.5)
         $u = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-        if ($u -match '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') {
-            $cs = Open-Remote ([int]$Matches[1]) $Matches[2]
+        if ($u -match '^http://127\.0\.0\.1:(\d+)/$') {
+            $cs = Open-Remote ([int]$Matches[1]) $script:TestPhone
             Send-Text $cs $HelloMsg
             Send-Text $cs '{"t":"sub","tab":"home"}'
             if (-not (Read-StateOf $cs 'home')) { Fail "C cycle $($k + 1): no Home state on the socket" }
@@ -908,7 +781,7 @@ try {
             # Home's lyrics follow its state: read everything first (a close with an unread
             # message throws in .NET's ClientWebSocket).
             $null = Sync-Remote $cs
-            $cs.CloseAsync('NormalClosure', 'bye', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
+            $cs.Close()
             $cs.Dispose()
         } else { Fail "C cycle $($k + 1): the remote did not start" }
         & $at ($on + 6.5)
@@ -925,9 +798,9 @@ try {
     $t0 = Get-Date
     & $at 3
     $fu = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($fu -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'F the remote did not start' }
+    if ($fu -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'F the remote did not start' }
     else {
-        $fp = [int]$Matches[1]; $ft = $Matches[2]
+        $fp = [int]$Matches[1]; $ft = $script:TestPhone
         $fs = Open-Remote $fp $ft
         Send-Text $fs $HelloMsg
         Send-Text $fs '{"t":"sub","tab":"home"}'
@@ -964,7 +837,7 @@ try {
         $fh2 = Read-StateOf $fs2 'home'
         $f3b = if ($fh2) { $fh2.data.focus } else { $null }
         $null = Sync-Remote $fs2
-        $fs2.CloseAsync('NormalClosure', 'bye', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
+        $fs2.Close()
         $fs2.Dispose()
         Write-Host ("F3 2 s later, a fresh socket's Home state: paused {0}, remaining {1} s (was {2})" -f $f3b.paused, $f3b.remaining_secs, $f3.remaining_secs)
         if (-not $f3b -or $f3b.remaining_secs -ne $f3.remaining_secs) { Fail 'F3 the paused remaining time moved' }
@@ -983,7 +856,7 @@ try {
         Write-Host ("F6 end: {0}; active {1}, source {2}" -f $r.code, $f6.active, $(if ($f6 -and $null -ne $f6.source) { $f6.source } else { 'none' }))
         if ($r.code -ne 200 -or -not $f6 -or $f6.active) { Fail 'F6 the session did not end' }
         $null = Sync-Remote $fs
-        $fs.CloseAsync('NormalClosure', 'bye', [Threading.CancellationToken]::None).Wait(3000) | Out-Null
+        $fs.Close()
         $fs.Dispose()
 
         # R5 (Remote Phase 2): the Home tab over the socket (see the header).
@@ -995,8 +868,9 @@ try {
         $offHome = @(Read-RemoteUntil $hr 'pong')
         $leak = @($offHome | Where-Object { $_.t -eq 'lyrics' }).Count
         Send-Text $hr '{"t":"sub","tab":"home"}'
-        Send-Text $hr '{"t":"ping"}'
-        $onHome = @(Read-RemoteUntil $hr 'pong')
+        # T0 builds both when it gets to it; a ping's answer, from the socket's own thread, can come first.
+        $onHome = @(Read-RemoteUntil $hr 'lyrics' 4000)
+        if (-not @($onHome | Where-Object { $_.t -eq 'state' -and $_.tab -eq 'home' }).Count) { $onHome += Read-StateOf $hr 'home' }
         $hs = @($onHome | Where-Object { $_.t -eq 'state' -and $_.tab -eq 'home' }) | Select-Object -Last 1
         $lyr = @($onHome | Where-Object { $_.t -eq 'lyrics' }) | Select-Object -First 1
         $h0 = if ($hs) { $hs.data } else { $null }
@@ -1040,11 +914,6 @@ try {
                 Write-Host ("R5 {0} {1}: ack {2} (want 400)" -f $c[0], $c[1], $r.code)
                 if ($r.code -ne 400) { Fail "R5 $($c[0]) $($c[1]) answered $($r.code)" }
             }
-            foreach ($op in 'island/hide', 'reminder/done', 'media/seek-to') {
-                $got = Send-Post $fp $ft $op '1'
-                Write-Host ("R5 POST /api/{0}: {1} (want 404)" -f $op, $got)
-                if ($got -ne 404) { Fail "R5 POST /api/$op answered $got" }
-            }
             # Off Home: the change is made, but no Home state is built or sent.
             Send-Text $hr '{"t":"sub","tab":"apps"}'
             $id++; $r = Send-HomeCmd $hr $id 'island/hide' (& $b (-not $hid0))
@@ -1078,9 +947,9 @@ try {
     $t0 = Get-Date
     & $at 7.5
     $cu = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($cu -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R6 the remote did not start' }
+    if ($cu -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R6 the remote did not start' }
     else {
-        $cp = [int]$Matches[1]; $ct = $Matches[2]
+        $cp = [int]$Matches[1]; $ct = $script:TestPhone
         $thr0 = Get-OwnThreadCount $p; $h0 = (Get-PiloxSample $p).Handles
         $in0 = [PiloxInput]::LastInput(); $cur0 = [PiloxInput]::Cursor()
         $still = {
@@ -1136,11 +1005,6 @@ try {
                 $id++; $r = Send-HomeCmd $cr $id $c[0] $c[1]
                 Write-Host ("R6 {0} {1}: ack {2} (want 400)" -f $c[0], ($c[1] -replace "`t", '\t'), $r.code)
                 if ($r.code -ne 400) { Fail "R6 $($c[0]) $($c[1]) answered $($r.code)" }
-            }
-            foreach ($op in 'key/press', 'key/back', 'key/type') {
-                $got = Send-Post $cp $ct $op 'esc'
-                Write-Host "R6 POST /api/${op}: $got (want 404)"
-                if ($got -ne 404) { Fail "R6 POST /api/$op answered $got" }
             }
             if (-not (& $still 'after every key command')) { Fail 'R6 a scripted key reached Windows'; $invalid = $true }
         }
@@ -1209,9 +1073,9 @@ try {
     $t0 = Get-Date
     & $at 7.5
     $au = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($au -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R7 the remote did not start' }
+    if ($au -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R7 the remote did not start' }
     else {
-        $ap = [int]$Matches[1]; $at7 = $Matches[2]
+        $ap = [int]$Matches[1]; $at7 = $script:TestPhone
         $in0 = [PiloxInput]::LastInput(); $cur0 = [PiloxInput]::Cursor()
         $thrNone = Get-OwnThreadCount $p
         $ar = Open-Remote $ap $at7
@@ -1311,10 +1175,9 @@ try {
                 if ($ic) { break }
             }
             if ($ic) {
-                $res = Invoke-WebRequest -UseBasicParsing "http://127.0.0.1:$ap/$at7/icon/$k"
-                $b = $res.RawContentStream.ToArray()
-                $png = $b.Length -gt 8 -and $b[0] -eq 0x89 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E -and $b[3] -eq 0x47
-                Write-Host ("R7 icon: {0} {1}, {2} bytes, PNG {3}, cache {4}" -f $res.StatusCode, $res.Headers['Content-Type'], $b.Length, $png, $res.Headers['Cache-Control'])
+                $b = Get-Picture $ar 901 'icon' $k
+                $png = $b -and $b.Length -gt 8 -and $b[0] -eq 0x89 -and $b[1] -eq 0x50 -and $b[2] -eq 0x4E -and $b[3] -eq 0x47
+                Write-Host ("R7 icon: {0} bytes, PNG {1}" -f $b.Length, $png)
                 if (-not $png) { Fail 'R7 the icon is not a PNG' }
             } else { Write-Host 'R7 icon: the shell gave no image for this app (the phone shows its letter)' }
             $id++; $r = Send-AppsCmd $ar $id 'app/launch' $k
@@ -1335,16 +1198,9 @@ try {
             Write-Host ("R7 {0} {1}: ack {2} (want {3})" -f $c[0], $c[1], $r.code, $c[2])
             if ($r.code -ne $c[2]) { Fail "R7 $($c[0]) $($c[1]) answered $($r.code)" }
         }
-        foreach ($op in 'app/launch', 'mixer/volume', 'macro/run', 'mic/mute', 'audio/output') {
-            $got = Send-Post $ap $at7 $op '1'
-            Write-Host "R7 POST /api/${op}: $got (want 404)"
-            if ($got -ne 404) { Fail "R7 POST /api/$op answered $got" }
-        }
-        foreach ($q in @(@('icon/zzzzzzzz', 400), @('icon/00000000', 404))) {
-            $got = Send-Raw $ap "GET /$at7/$($q[0]) HTTP/1.1`r`nHost: 127.0.0.1:$ap`r`n`r`n"
-            Write-Host "R7 GET /$($q[0]): $got (want $($q[1]))"
-            if ($got -ne $q[1]) { Fail "R7 GET /$($q[0]) answered $got" }
-        }
+        $none = Get-Picture $ar 902 'icon' '00000000'
+        Write-Host ("R7 an icon nobody has: {0} bytes (want 0)" -f $none.Length)
+        if ($null -eq $none -or $none.Length -ne 0) { Fail 'R7 the answer for a missing icon' }
         # Tab-scoped: on Home, an Apps change sends no Apps state.
         Send-Text $ar '{"t":"sub","tab":"home"}'
         [void](Read-StateOf $ar 'home')
@@ -1428,9 +1284,9 @@ try {
     $upDir = Join-Path $script:TestDataDir 'uploads'
     $secret = 'Pilox R8 clip ' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     $testUrl = 'https://example.com/pilox-r8?q=' + [guid]::NewGuid().ToString('N').Substring(0, 8)
-    if ($tu -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R8 the remote did not start' }
+    if ($tu -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R8 the remote did not start' }
     else {
-        $tp = [int]$Matches[1]; $tt = $Matches[2]
+        $tp = [int]$Matches[1]; $tt = $script:TestPhone
         $thrNone = Get-OwnThreadCount $p
         $tr = Open-Remote $tp $tt
         Send-Text $tr $HelloMsg
@@ -1487,20 +1343,14 @@ try {
             Write-Host ("R8 url/open {0}: ack {1} (want {2})" -f $label, $r.code, $want)
             if ($r.code -ne $want) { Fail "R8 url/open $label answered $($r.code)" }
         }
-        foreach ($op in @('clip/send', 'clip/pull', 'url/open')) {
-            $got = Send-Post $tp $tt $op 'x'
-            Write-Host "R8 POST /api/${op}: $got (want 404)"
-            if ($got -ne 404) { Fail "R8 POST /api/$op answered $got" }
-        }
 
         # Files: a round trip, the zone mark, the state, a name taken, several in one request.
-        $bnd = '----PiloxR8Boundary4B'
         # Under the cap: a refused upload sends no state, and a read that times out aborts .NET's
         # WebSocket, so every wait below expects something that does come.
         $data = New-Object byte[] (700 * 1024 + 17)
         (New-Object System.Random 48).NextBytes($data)
-        $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd @(, @('r8 photo.jpg', $data)))
-        $saved = if ($u.json) { $u.json.files[0].name } else { '' }
+        $u = Send-Upload $tp $tt 'r8 photo.jpg' $data
+        $saved = $u.name
         $path = Join-Path $upDir $saved
         $intact = $saved -and (Test-Path -LiteralPath $path) -and ((Get-FileHash -LiteralPath $path).Hash -eq (Get-FileHash -InputStream (New-Object IO.MemoryStream (, $data))).Hash)
         $zone = if ($saved) { (Get-Content -LiteralPath $path -Stream Zone.Identifier -ErrorAction SilentlyContinue) -join ' ' } else { '' }
@@ -1511,19 +1361,14 @@ try {
         $rx = @(if ($st) { $st.data.received })
         Write-Host ("R8 transfer state after the upload: received {0}, first '{1}' {2} bytes" -f $rx.Count, $(if ($rx.Count) { $rx[0].name }), $(if ($rx.Count) { $rx[0].bytes }))
         if (-not $rx.Count -or $rx[0].name -ne 'r8 photo.jpg' -or $rx[0].bytes -ne $data.Length) { Fail 'R8 the upload did not reach the Transfer state' }
-        $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd @(, @('r8 photo.jpg', [byte[]](1, 2, 3))))
-        $saved2 = if ($u.json) { $u.json.files[0].name } else { '' }
+        $u = Send-Upload $tp $tt 'r8 photo.jpg' ([byte[]](1, 2, 3))
+        $saved2 = $u.name
         Write-Host "R8 same name again: $($u.status), saved as '$saved2' (want 'r8 photo (2).jpg')"
         if ($saved2 -ne 'r8 photo (2).jpg') { Fail 'R8 a taken name was not given (2)' }
-        $three = @(@('a.txt', [byte[]](97)), @('b.txt', [byte[]](98)), @('c.txt', [byte[]](99)))
-        $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd $three)
-        $names = if ($u.json) { @($u.json.files | ForEach-Object { $_.name }) -join ',' } else { '' }
-        Write-Host "R8 three files in one request: $($u.status), saved $($u.json.saved): $names"
-        if ($u.status -ne 200 -or $names -ne 'a.txt,b.txt,c.txt') { Fail 'R8 a multi-file request did not save every file' }
         $before = @(Get-ChildItem -LiteralPath $upDir -File).Count
         # Unsafe names: refused, nothing written in the folder or next to it.
         foreach ($bad in @('..\evil.txt', '../evil.txt', 'C:\evil.txt', '\\host\share\evil.txt', 'CON.txt', 'nul.jpg', 'a:b.txt', 'evil.txt::$DATA')) {
-            $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd @(, @($bad, [byte[]](1))))
+            $u = Send-Upload $tp $tt $bad ([byte[]](1))
             Write-Host ("R8 upload named {0}: {1} (want 400)" -f $bad, $u.status)
             if ($u.status -ne 400) { Fail "R8 an upload named $bad answered $($u.status)" }
         }
@@ -1531,29 +1376,24 @@ try {
         $outside = @(Get-ChildItem -LiteralPath $script:TestDataDir -Recurse -File -Filter 'evil*').Count
         Write-Host "R8 after the unsafe names: files in the folder $after (was $before), evil* anywhere in the test folder $outside"
         if ($after -ne $before -or $outside -ne 0) { Fail 'R8 an unsafe name wrote a file' }
-        $got = Send-Raw $tp "POST /$tt/upload HTTP/1.1`r`nHost: 127.0.0.1:$tp`r`nContent-Type: multipart/form-data; boundary=$bnd`r`nContent-Length: $($d.cap + 1MB)`r`n`r`n"
+        $got = Get-Refusal $tp $tt ('{"open":"upload","name":"big.bin","size":' + ($d.cap + 1MB) + '}')
         Write-Host "R8 upload over the cap (cap + 1 MB declared): $got (want 413, before any body)"
         if ($got -ne 413) { Fail "R8 an upload over the cap answered $got" }
-        # Cut off mid-body: the finished part and the open one are both deleted.
-        $cut = Get-MultipartMany $bnd @(@('done part.bin', [byte[]](1, 2, 3)), @('half part.bin', (New-Object byte[] (1024 * 1024))))
-        $c = New-Object System.Net.Sockets.TcpClient
-        $c.Connect('127.0.0.1', $tp)
-        $cs = $c.GetStream()
-        $hd = [System.Text.Encoding]::ASCII.GetBytes("POST /$tt/upload HTTP/1.1`r`nHost: 127.0.0.1:$tp`r`nContent-Type: multipart/form-data; boundary=$bnd`r`nContent-Length: $($cut.Length)`r`n`r`n")
-        $cs.Write($hd, 0, $hd.Length)
-        $cs.Write($cut, 0, 600 * 1024)
+        # Cut off half-way: what came is deleted.
+        $c = Open-Sealed $tp $tt '{"open":"upload","name":"half part.bin","size":1000000}'
+        foreach ($i in 1..8) { $c.Send((New-Object byte[] 65536), 1) }
         Start-Sleep -Milliseconds 400
         $mid = @(Get-ChildItem -LiteralPath $upDir -File).Count
-        $c.Close()
+        $c.Dispose()
         Start-Sleep -Milliseconds 1500
         $left = @(Get-ChildItem -LiteralPath $upDir -File).Count
         Write-Host "R8 upload cut off mid-body: files while sending $mid, after the cut $left (want $before)"
         if ($left -ne $before) { Fail 'R8 a broken-off upload left files behind' }
-        if ($mid -le $before) { Write-Host 'R8 note: the cut came before the server opened the parts' }
+        if ($mid -le $before) { Fail 'R8 the file was not there while it was being sent' }
         # Tab-scoped: uploads while the phone is on Home send no Transfer state.
         Send-Text $tr '{"t":"sub","tab":"home"}'
         [void](Read-StateOf $tr 'home')
-        $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd @(, @('on home.txt', [byte[]](1))))
+        $u = Send-Upload $tp $tt 'on home.txt' ([byte[]](1))
         Start-Sleep -Milliseconds 800
         $msgs = @(Sync-Remote $tr)
         $trMsgs = @($msgs | Where-Object { $_.t -eq 'state' -and $_.tab -eq 'transfer' }).Count
@@ -1565,7 +1405,7 @@ try {
             Send-Text $tr '{"t":"sub","tab":"transfer"}'
             $x = Read-StateOf $tr 'transfer'
             $r = Send-TransferCmd $tr (++$id) 'clip/pull' $null
-            $u = Send-Upload $tp $tt $bnd (Get-MultipartMany $bnd @(, @("cycle $k2.bin", $data)))
+            $u = Send-Upload $tp $tt "cycle $k2.bin" $data
             [void](Read-StateOf $tr 'transfer')
             Send-Text $tr '{"t":"sub","tab":"home"}'
             [void](Read-StateOf $tr 'home')
@@ -1601,7 +1441,7 @@ try {
     $tlog = Get-PiloxLog $p
     $want = @('chars (scripted run: not set)', 'deck: clip set 65536 chars (scripted run: not set)',
         'deck: clip pull code=204', 'deck: clip pull code=200', 'deck: url open (scripted run: not opened)',
-        'deck: upload files=1 bytes=', 'deck: upload files=3 bytes=', 'deck: upload refused status=400')
+        'deck: upload bytes=', 'deck: upload refused status=400')
     foreach ($w2 in $want) {
         $hit = @($tlog | Where-Object { $_ -like "*$w2*" })
         if ($hit.Count -eq 0) { Fail "R8 log has no '$w2'" } else { Write-Host "log: $($hit[0])" }
@@ -1629,9 +1469,9 @@ try {
     [System.IO.File]::WriteAllBytes((Join-Path $offerDir 'r9 gone.txt'), $goneData)
     & $at 6
     $ou = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($ou -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R9 the remote did not start' }
+    if ($ou -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R9 the remote did not start' }
     else {
-        $op = [int]$Matches[1]; $ot = $Matches[2]
+        $op = [int]$Matches[1]; $ot = $script:TestPhone
         $thrNone = Get-OwnThreadCount $p
         $or = Open-Remote $op $ot
         Send-Text $or $HelloMsg
@@ -1662,17 +1502,15 @@ try {
             if ([long]$f.bytes -ne $w[1].Length) { Fail "R9 '$($w[0])' listed as $($f.bytes) bytes, is $($w[1].Length)" }
             $dl = Get-Download $op $ot ([string]$f.id)
             $same = [System.Linq.Enumerable]::SequenceEqual([byte[]]$dl.body, [byte[]]$w[1])
-            $cd = if ($dl.head -match '(?im)^Content-Disposition:\s*(.+)$') { $Matches[1].Trim() } else { '' }
-            $enc = [Uri]::EscapeDataString($w[0])
-            Write-Host ("R9 GET /file/{0}: {1}, {2} bytes, intact {3}, named {4}" -f $f.id, $dl.status, $dl.body.Length, $same, ($cd -like "*UTF-8''$enc"))
-            if ($dl.status -ne 200 -or -not $same) { Fail "R9 /file/$($f.id) did not round-trip" }
-            if ($cd -notlike "*UTF-8''$enc") { Fail "R9 /file/$($f.id) is not named '$($w[0])': $cd" }
+            Write-Host ("R9 file {0}: {1}, {2} bytes, intact {3}, named {4}" -f $f.id, $dl.status, $dl.body.Length, $same, ($dl.name -ceq $w[0]))
+            if ($dl.status -ne 200 -or -not $same) { Fail "R9 file $($f.id) did not round-trip" }
+            if ($dl.name -cne $w[0]) { Fail "R9 file $($f.id) is not named '$($w[0])'" }
         }
         $maxId = [int]($sh | Measure-Object -Property id -Maximum).Maximum
-        foreach ($bad in @('0', [string]($maxId + 1), '99999', 'abc', '1x', '-1')) {
+        foreach ($bad in @('0', [string]($maxId + 1), '99999')) {
             $code = (Get-Download $op $ot $bad).status
-            Write-Host "R9 GET /file/${bad}: $code (want 404)"
-            if ($code -ne 404) { Fail "R9 /file/$bad answered $code" }
+            Write-Host "R9 file ${bad}: $code (want 404)"
+            if ($code -ne 404) { Fail "R9 file $bad answered $code" }
         }
         # A file deleted on the PC drops off the next time Transfer opens.
         $goneId = if ($byName['r9 gone.txt']) { $byName['r9 gone.txt'].id } else { 0 }
@@ -1703,9 +1541,9 @@ try {
         & $at 34
         $or.Dispose()
         $ou2 = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-        if ($ou2 -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R9 the remote did not start again' }
+        if ($ou2 -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R9 the remote did not start again' }
         else {
-            $op = [int]$Matches[1]; $ot = $Matches[2]
+            $op = [int]$Matches[1]; $ot = $script:TestPhone
             $or = Open-Remote $op $ot
             Send-Text $or $HelloMsg
             [void](Read-RemoteUntil $or 'welcome')
@@ -1769,9 +1607,9 @@ try {
     # The baseline waits for the threads Pilox starts in its first seconds (as R9's does).
     & $at 6
     $su = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($su -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { Fail 'R10 the remote did not start' }
+    if ($su -notmatch '^http://127\.0\.0\.1:(\d+)/$') { Fail 'R10 the remote did not start' }
     else {
-        $sp = [int]$Matches[1]; $sk = $Matches[2]
+        $sp = [int]$Matches[1]; $sk = $script:TestPhone
         $thrNone = Get-OwnThreadCount $p
         $sr = Open-Remote $sp $sk
         Send-Text $sr $HelloMsg
@@ -1904,9 +1742,9 @@ try {
     # After the start-up modules (agents pipe, listeners at ~5.5 s) and the trim.
     & $at 7.5
     $u = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { throw 'M the remote did not start' }
-    $mport = [int]$Matches[1]; $mtoken = $Matches[2]
-    [void](Send-Raw $mport "GET /$mtoken/manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n")
+    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/$') { throw 'M the remote did not start' }
+    $mport = [int]$Matches[1]; $mtoken = $script:TestPhone
+    [void](Send-Raw $mport "GET /manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n")
     Start-Sleep -Milliseconds 400
     $m0 = Get-PiloxSample $p; $mt0 = Get-OwnThreadCount $p
     Write-Host ("M baseline (remote on, no mirror): pilox threads {0}, all threads {1}, handles {2}, private {3} MB, working set {4} MB" -f $mt0, $m0.Threads, $m0.Handles, $m0.PrivateMB, $m0.WorkingSetMB)
@@ -1943,7 +1781,7 @@ try {
     Write-Host ("M1 frame 2 (1080p, still desktop): {0} bytes, valid JPEG {1}, {2}x{3}, {4} ms after the switch" -f $(if ($f2) { $f2.Length } else { 0 }), (Test-Jpeg $f2), $d2[0], $d2[1], $f2ms)
     if (-not (Test-Jpeg $f2)) { Fail "M1 no $e1080-line frame after 'q 1080'" }
     # A second phone while one watches.
-    $second = Send-Raw $mport "GET /$mtoken/ws/mirror HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n"
+    $second = Get-Refusal $mport $mtoken '{"open":"mirror"}'
     Write-Host "M2 second viewer: $second (want 409)"
     if ($second -ne 409) { Fail "M2 a second viewer got $second" }
     Close-Mirror $first
@@ -1998,7 +1836,7 @@ try {
     if ($cpu -gt 0) { Fail "M5 $cpu ms of CPU over 10 s idle" }
     # The demo turns "Allow screen mirroring" off at 100 s.
     & $at 102
-    $denied = Send-Raw $mport "GET /$mtoken/ws/mirror HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n"
+    $denied = Get-Refusal $mport $mtoken '{"open":"mirror"}'
     Write-Host "M6 with Allow screen mirroring off: $denied (want 403)"
     if ($denied -ne 403) { Fail "M6 a disabled mirror answered $denied" }
     if (-not $p.WaitForExit(20000)) { Fail 'the mirror demo did not exit' }
@@ -2020,9 +1858,9 @@ try {
     $t0 = Get-Date
     & $at 7.5
     $u = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { throw 'M4 the remote did not start' }
-    $mport = [int]$Matches[1]; $mtoken = $Matches[2]
-    [void](Send-Raw $mport "GET /$mtoken/manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n")
+    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/$') { throw 'M4 the remote did not start' }
+    $mport = [int]$Matches[1]; $mtoken = $script:TestPhone
+    [void](Send-Raw $mport "GET /manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$mport`r`n`r`n")
     Start-Sleep -Milliseconds 400
     $m0 = Get-PiloxSample $p; $mt0 = Get-OwnThreadCount $p
     Write-Host ("M4 baseline (remote on, no mirror): pilox threads {0}, all threads {1}, handles {2}, private {3} MB" -f $mt0, $m0.Threads, $m0.Handles, $m0.PrivateMB)
@@ -2060,9 +1898,9 @@ try {
     $t0 = Get-Date
     & $at 7.5
     $u = if (Test-Path $urlFile) { (Get-Content $urlFile -Raw).Trim() } else { '' }
-    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/([0-9a-f]{32})/$') { throw 'A the remote did not start' }
-    $aport = [int]$Matches[1]; $atoken = $Matches[2]
-    [void](Send-Raw $aport "GET /$atoken/manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$aport`r`n`r`n")
+    if ($u -notmatch '^http://127\.0\.0\.1:(\d+)/$') { throw 'A the remote did not start' }
+    $aport = [int]$Matches[1]; $atoken = $script:TestPhone
+    [void](Send-Raw $aport "GET /manifest.webmanifest HTTP/1.1`r`nHost: 127.0.0.1:$aport`r`n`r`n")
     Start-Sleep -Milliseconds 400
     $a0 = Get-PiloxSample $p; $at0 = Get-OwnThreadCount $p
     Write-Host ("A baseline (remote on, no audio): pilox threads {0}, all threads {1}, handles {2}, private {3} MB" -f $at0, $a0.Threads, $a0.Handles, $a0.PrivateMB)
@@ -2070,7 +1908,7 @@ try {
     $h = Receive-Header $first 5000
     Write-Host "A1 audio WebSocket: $($first.State), first message: $h"
     if (-not (Test-AudioHeader $h)) { Fail 'A1 the first audio message is not the JSON header' }
-    $second = Send-Raw $aport "GET /$atoken/ws/audio HTTP/1.1`r`nHost: 127.0.0.1:$aport`r`n`r`n"
+    $second = Get-Refusal $aport $atoken '{"open":"audio"}'
     Write-Host "A2 a second listener: $second (want 409)"
     if ($second -ne 409) { Fail "A2 a second listener answered $second" }
     Close-Mirror $first
@@ -2100,7 +1938,7 @@ try {
     Write-Host ("A4 idle 10 s after the last disconnect: process CPU {0} ms, private {1} MB, working set {2} MB, handles {3}" -f $cpu, $i1.PrivateMB, $i1.WorkingSetMB, $i1.Handles)
     if ($cpu -gt 0) { Fail "A4 $cpu ms of CPU over 10 s idle" }
     & $at 102
-    $denied = Send-Raw $aport "GET /$atoken/ws/audio HTTP/1.1`r`nHost: 127.0.0.1:$aport`r`n`r`n"
+    $denied = Get-Refusal $aport $atoken '{"open":"audio"}'
     Write-Host "A5 with Allow screen mirroring off: $denied (want 403)"
     if ($denied -ne 403) { Fail "A5 a disabled audio stream answered $denied" }
     if (-not $p.WaitForExit(20000)) { Fail 'the audio demo did not exit' }

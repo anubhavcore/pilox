@@ -1,7 +1,8 @@
 //! The Deck's sockets and threads (ARCHITECTURE §9.4). Started and dropped on T2; nothing here
-//! runs on T0. One request per connection (`Connection: close`), except the WebSocket, which
-//! stays open for the trackpad and the remote. Logs carry counts and status codes only: never
-//! the token, the PIN, a file name, a path or a command's target.
+//! runs on T0. Plain HTTP serves the phone's page and nothing else: it holds no secret, so anybody on
+//! the network may read it. Everything a phone says or gets goes through `/ws`, sealed
+//! (`seal.rs`), and each connection says what it is for (`Open`). Logs carry counts and status codes
+//! only: never the PIN, a phone's key, a file name, a path or a command's target.
 //!
 //! The accept thread waits on two events (Step 9a): the listener's FD_ACCEPT and the stop
 //! event, so it uses no CPU while idle and stops without a wake-up connection, even when the
@@ -11,7 +12,6 @@
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -21,12 +21,13 @@ use windows::Win32::Foundation::HANDLE;
 
 use super::apps::{AppsCmd, AppsIndex, MacroRun};
 use super::audio;
-use super::http::{self, HttpError, Method, Pair, Patience, PinGate};
+use super::files;
+use super::http::{self, Pair, Patience, PinGate};
 use super::mirror::{self, Control, Next, Pacer, PxRect, Quality, Touch};
-use super::multipart::{self, Event, Multipart};
 use super::pairing::{self, PairAnswer, PairAsk};
 use super::proto::{self, Bye, ClientMsg, Tab};
 use super::remote::{self, Guarded, Parsed, PowerGuard};
+use super::seal::{self, Open, Sealed};
 use super::system;
 use super::trackpad::{self, Coalescer, Held, KeyCmd};
 use super::transfer::TransferCmd;
@@ -37,10 +38,10 @@ use crate::platform::loopback::{Loopback, MuteGuard};
 use crate::platform::{self, net, Event as KEvent, WaitAny};
 use crate::store::deck_key::{self, DeckKey};
 
-/// Requests served at once (pages, art, icons, uploads, downloads); one more takes the place of
-/// the oldest that has not shown the token, or gets 503. Sockets have their own slots, so an
-/// open socket never starves a request. Six is a browser's own limit per host: the Remote
-/// shell's page, manifest and icons load together.
+/// Requests served at once (the page's files, uploads, downloads, connections still being
+/// opened); one more takes the place of the oldest that is not a paired phone's, or gets 503.
+/// Open sockets have their own slots, so they never starve a request. Six is a browser's own
+/// limit per host: the Remote shell's page, script, manifest and icons load together.
 pub const MAX_CONNS: usize = 6;
 /// Open Pilox Remote sockets (Remote Phase 1); a fifth gets 503.
 pub const MAX_REMOTE: usize = 4;
@@ -54,8 +55,8 @@ pub const MAX_MIRROR: usize = 1;
 /// Messages queued per Remote socket; a phone that falls this far behind is cut off (it
 /// reconnects and gets a fresh state), so T0's publish never waits.
 const SUB_QUEUE: usize = 8;
-/// A request's head must arrive within this long, and so must a pairing body and every
-/// `MOVE_BYTES` of an upload; a quiet WebSocket is pinged after it.
+/// A request's head must arrive within this long, and so must each message that opens a
+/// connection; a quiet trackpad is pinged after it.
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// What has to arrive for a transfer to count as moving.
 const MOVE_BYTES: usize = 64 * 1024;
@@ -65,13 +66,23 @@ const LINGER: Duration = Duration::from_secs(2);
 const BYE_WAIT: Duration = Duration::from_millis(300);
 /// How long a phone's Pull waits for T0 to read the clipboard (503 after).
 const PULL_WAIT: Duration = Duration::from_millis(1500);
-/// Pilox Remote, the phone app (Remote Phase 1): its page, manifest, service worker and
-/// icons, embedded and served from memory (nothing is written to disk).
-const ASSETS: [Asset; 5] = [
+/// The phone app's files (Remote Phase 1), embedded and served from memory (nothing is written
+/// to disk). None of them holds a secret.
+const ASSETS: [Asset; 7] = [
     Asset::new(
         "/",
         "text/html; charset=utf-8",
         include_bytes!("../../../assets/remote/index.html"),
+    ),
+    Asset::new(
+        "/pair",
+        "text/html; charset=utf-8",
+        include_bytes!("../../../assets/remote/pair.html"),
+    ),
+    Asset::new(
+        "/seal.js",
+        "text/javascript; charset=utf-8",
+        include_bytes!("../../../assets/remote/seal.js"),
     ),
     Asset::new(
         "/manifest.webmanifest",
@@ -94,16 +105,11 @@ const ASSETS: [Asset; 5] = [
         include_bytes!("../../../assets/remote/icon-512.png"),
     ),
 ];
-/// The PIN page served at "/" (Step 9a): no token, nothing but the pairing form.
-const PAIR_PAGE: &[u8] = include_bytes!("../../../assets/remote/pair.html");
 /// Activity reaches T0 at most this often.
 const ACTIVITY_MS: u64 = 30_000;
-/// WebSocket messages larger than this are refused (frames are 5 bytes, commands a few dozen).
-const MAX_WS_MESSAGE: usize = 4 * 1024;
-/// A pairing body is six digits; more is refused.
-const MAX_PAIR_BODY: u64 = 64;
-
-/// One embedded Remote file: its path after the token, type, bytes and validator. The page
+/// The largest trackpad message (frames are 5 bytes).
+const MAX_PAD: usize = 256;
+/// One embedded Remote file: its path, type, bytes and validator. The page
 /// and manifest are revalidated on every load (`no-cache` + ETag, a 304 costs no body); the
 /// ETag is a hash of the bytes made at compile time, so a new build is fetched at once.
 struct Asset {
@@ -141,7 +147,7 @@ const fn fnv1a(b: &[u8]) -> u64 {
 }
 
 /// Where a connection stands, which decides who gives way when every slot is taken.
-/// It has shown neither the token nor the right PIN: anybody on the network can hold one.
+/// It has shown neither a phone's key nor the right PIN: anybody on the network can hold one.
 const STAGE_NEW: u8 = 0;
 /// A paired phone's request.
 const STAGE_KNOWN: u8 = 1;
@@ -150,16 +156,26 @@ const STAGE_SOCKET: u8 = 2;
 /// Cut off to make room; its thread is about to end.
 const STAGE_OUT: u8 = 3;
 
+/// What the accept thread knows of a connection; its own thread keeps it up to date.
+#[derive(Default)]
+struct Info {
+    stage: AtomicU8,
+    /// The phone it is, or says it is (`seal::NOBODY`: none).
+    phone: AtomicU64,
+    /// A Remote socket: T0 ends it with a word (`Sub::end`).
+    remote: AtomicBool,
+}
+
 struct Conn {
     /// A clone of the socket, to shut it down.
     sock: TcpStream,
     thread: JoinHandle<()>,
-    stage: Arc<AtomicU8>,
+    info: Arc<Info>,
 }
 
 impl Conn {
     fn stage(&self) -> u8 {
-        self.stage.load(Ordering::SeqCst)
+        self.info.stage.load(Ordering::SeqCst)
     }
 }
 
@@ -167,12 +183,13 @@ impl Conn {
 /// MAX_REMOTE + MAX_WS + MAX_MIRROR + audio::MAX_AUDIO entries.
 type Conns = Arc<Mutex<Vec<Conn>>>;
 
-/// The current artwork for `/<token>/art`: its generation and the encoded bytes.
+/// The current artwork a phone may ask for: its generation and the encoded bytes.
 pub type Art = Option<(u64, Arc<[u8]>)>;
 
 /// One Pilox Remote socket, as T0 sees it: its queue, the event that wakes its thread, and the
 /// tab it has open (`proto::NO_TAB` before its first `sub`; the connection thread stores it).
 pub struct Sub {
+    phone: u64,
     tx: mpsc::SyncSender<Arc<str>>,
     wake: Arc<KEvent>,
     tab: Arc<AtomicU8>,
@@ -198,8 +215,8 @@ impl Sub {
     }
 }
 
-/// The token and PIN in force and the PIN check's state. T0 sends a replacement key through
-/// `rx` (Regenerate), drained before every check; T0 never takes this lock.
+/// The PIN and the paired phones in force and the PIN check's state. T0 sends a newer key
+/// through `rx`, drained before every look; T0 never takes this lock.
 struct Auth {
     key: DeckKey,
     gate: PinGate,
@@ -218,6 +235,8 @@ struct Shared {
     auth: Mutex<Auth>,
     /// Pairing is open until then, ms after `started` (T0 moves it on).
     pair_until: AtomicU64,
+    /// The owner made a new code: the PIN check starts over.
+    new_code: AtomicBool,
     /// A phone waits for the owner's answer: one at a time.
     pair_asking: AtomicUsize,
     /// The files offered to the phone; T0 sends replacements through `files_rx`, which the
@@ -254,6 +273,8 @@ pub struct Server {
     shared: Arc<Shared>,
     /// Signalled by Drop; the accept thread waits on it beside the listener's event.
     stop_event: Arc<KEvent>,
+    /// Phones were removed: the accept thread cuts their connections off.
+    removed_event: Arc<KEvent>,
     accept: Option<JoinHandle<()>>,
     conns: Conns,
     files_tx: mpsc::Sender<Vec<SharedFile>>,
@@ -264,15 +285,17 @@ pub struct Server {
     /// only.
     sub_rx: mpsc::Receiver<Sub>,
     subs: Vec<Sub>,
-    /// T0's copy of the key in force (the QR code and the PIN shown).
+    /// T0's copy of the key in force (the QR code, the PIN and the phones shown).
     key: DeckKey,
+    /// Phones removed while this server runs: one that was just connecting is let go too.
+    removed: Vec<u64>,
     /// Network changes while it runs (the owner's start only).
     _watch: Option<net::AddressWatch>,
 }
 
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never the token.
+        // Never the key.
         f.debug_struct("Server")
             .field("port", &self.addr.port())
             .finish_non_exhaustive()
@@ -315,6 +338,7 @@ impl Server {
         let to_io = |e: windows::core::Error| std::io::Error::from_raw_os_error(e.code().0);
         let accept_event = KEvent::new(false).map_err(to_io)?;
         let stop_event = Arc::new(KEvent::new(true).map_err(to_io)?);
+        let removed_event = Arc::new(KEvent::new(false).map_err(to_io)?);
         let mirror_stop = KEvent::new(true).map_err(to_io)?;
         net::signal_on_accept(&listener, &accept_event)?;
         let (files_tx, files_rx) = mpsc::channel();
@@ -341,6 +365,7 @@ impl Server {
             }),
             // Turning the remote on is asking to pair.
             pair_until: AtomicU64::new(pairing::OPEN_MS),
+            new_code: AtomicBool::new(false),
             pair_asking: AtomicUsize::new(0),
             cfg,
             stop: AtomicBool::new(false),
@@ -362,16 +387,18 @@ impl Server {
             audio_open: AtomicUsize::new(0),
         });
         let conns: Conns = Arc::default();
-        let (s2, c2, e2) = (shared.clone(), conns.clone(), stop_event.clone());
+        let (s2, c2) = (shared.clone(), conns.clone());
+        let (e2, r2) = (stop_event.clone(), removed_event.clone());
         let accept = std::thread::Builder::new()
             .name("pilox-deck".into())
             .stack_size(64 * 1024)
-            .spawn(move || accept_loop(&listener, &accept_event, &e2, &s2, &c2))?;
+            .spawn(move || accept_loop(&listener, [&accept_event, &e2, &r2], &s2, &c2))?;
         log!("deck: listening port={}", addr.port());
         Ok(Server {
             addr,
             shared,
             stop_event,
+            removed_event,
             accept: Some(accept),
             conns,
             files_tx,
@@ -381,6 +408,7 @@ impl Server {
             sub_rx,
             subs: Vec::new(),
             key,
+            removed: Vec::new(),
             _watch: watch,
         })
     }
@@ -396,10 +424,6 @@ impl Server {
         self.addr.port()
     }
 
-    pub fn token(&self) -> &str {
-        &self.key.token
-    }
-
     pub fn key(&self) -> &DeckKey {
         &self.key
     }
@@ -409,24 +433,29 @@ impl Server {
         let _ = self.files_tx.send(files);
     }
 
-    /// A new token and PIN take effect with the next request (T0: a channel send, no lock):
-    /// the old token answers 404 from then on.
+    /// A newer key takes effect with the next connection (T0: a channel send, no lock). A phone
+    /// that is no longer in it ends now: its Remote socket is told `bye unpaired`, its other
+    /// connections are cut off by the accept thread. The others stay.
     pub fn set_key(&mut self, key: DeckKey) {
+        // Two threads may have changed it one after the other and reported in the other order.
+        if key.rev <= self.key.rev {
+            return;
+        }
         let _ = self.key_tx.send(key.clone());
-        let unpaired = key.token != self.key.token;
+        let gone = self.key.phones.iter().map(|p| p.number());
+        let gone: Vec<u64> = gone.filter(|&id| key.phone(id).is_none()).collect();
         self.key = key;
-        if unpaired {
-            // New code: the owner is about to pair their phones again.
-            self.open_pairing();
-        }
-        // Phones paired with the old token end now: a Remote socket is told `bye unpaired`. A
-        // new PIN alone (after a pairing lockout) keeps them: their token still works.
-        if unpaired {
+        if !gone.is_empty() {
+            self.removed.extend(gone);
+            self.removed_event.set();
             self.take_subs();
-            for s in self.subs.drain(..) {
-                s.end();
-            }
         }
+    }
+
+    /// New code: its PIN is checked from the first try on, and pairing is open.
+    pub fn new_code(&self) {
+        self.shared.new_code.store(true, Ordering::SeqCst);
+        self.open_pairing();
     }
 
     /// Opens pairing for `pairing::OPEN_MS` from now: the owner has the code in front of them
@@ -444,6 +473,12 @@ impl Server {
     fn take_subs(&mut self) {
         while let Ok(s) = self.sub_rx.try_recv() {
             self.subs.push(s);
+        }
+        for s in self
+            .subs
+            .extract_if(.., |s| self.removed.contains(&s.phone))
+        {
+            s.end();
         }
         self.subs
             .retain(|s| s.tab.load(Ordering::SeqCst) != TAB_GONE);
@@ -483,7 +518,7 @@ impl Server {
         }
     }
 
-    /// The artwork the phone fetches from `/<token>/art?v=<gen>` (T0: a channel send).
+    /// The artwork a phone asks for by its generation (T0: a channel send).
     pub fn set_art(&self, art: Art) {
         let _ = self.art_tx.send(art);
     }
@@ -543,16 +578,16 @@ impl Drop for Server {
     }
 }
 
-fn accept_loop(
-    listener: &TcpListener,
-    accept_event: &KEvent,
-    stop_event: &KEvent,
-    shared: &Arc<Shared>,
-    conns: &Conns,
-) {
+/// `events`: a connection waits, the server stops, a phone was removed.
+fn accept_loop(listener: &TcpListener, events: [&KEvent; 3], shared: &Arc<Shared>, conns: &Conns) {
+    let handles = events.map(KEvent::raw);
     loop {
-        match platform::wait_any(&[accept_event.raw(), stop_event.raw()], None) {
+        match platform::wait_any(&handles, None) {
             WaitAny::Signaled(0) => {}
+            WaitAny::Signaled(2) => {
+                cut_off_removed(shared, conns);
+                continue;
+            }
             _ => return,
         }
         if shared.stop.load(Ordering::SeqCst) {
@@ -562,6 +597,21 @@ fn accept_loop(
         // adapter went away) waits for the next event instead of spinning.
         while let Ok((s, _)) = listener.accept() {
             admit(s, shared, conns);
+        }
+    }
+}
+
+/// Ends what a removed phone still has open; its Remote socket hears it from T0. A connection
+/// notes its phone before it looks the key up, so one that got through just before is seen here.
+fn cut_off_removed(shared: &Shared, conns: &Conns) {
+    let list = lock(conns);
+    let mut a = lock(&shared.auth);
+    let key = current_key(&mut a);
+    for c in list.iter() {
+        let id = c.info.phone.load(Ordering::SeqCst);
+        let told = c.info.remote.load(Ordering::SeqCst);
+        if id != seal::NOBODY && !told && key.phone(id).is_none() {
+            net::abort_connection(&c.sock);
         }
     }
 }
@@ -588,30 +638,27 @@ fn admit(mut s: TcpStream, shared: &Arc<Shared>, conns: &Conns) {
     let _ = s.set_nodelay(true);
     let Ok(sock) = s.try_clone() else { return };
     let sh = shared.clone();
-    let stage = Arc::new(AtomicU8::new(STAGE_NEW));
-    let st = stage.clone();
+    let info = Arc::new(Info::default());
+    let theirs = info.clone();
     let t = std::thread::Builder::new()
         .name("pilox-deck-c".into())
         .stack_size(128 * 1024)
-        .spawn(move || serve(s, &sh, &st));
+        .spawn(move || serve(s, &sh, &theirs));
     if let Ok(thread) = t {
-        list.push(Conn {
-            sock,
-            thread,
-            stage,
-        });
+        list.push(Conn { sock, thread, info });
     }
 }
 
-/// Every slot is taken: the oldest connection without the token gives way, so that a stranger
-/// on the Wi-Fi who holds connections open does not keep the owner's phone out. A phone's own
-/// request shows the token within milliseconds. False: nobody can go, or too many still are.
+/// Every slot is taken: the oldest connection that is not a paired phone's gives way, so that a
+/// stranger on the Wi-Fi who holds connections open does not keep the owner's phone out. A phone
+/// shows its key within milliseconds. False: nobody can go, or too many still are.
 fn make_room(list: &[Conn]) -> bool {
     if list.iter().filter(|c| c.stage() == STAGE_OUT).count() >= MAX_CONNS {
         return false;
     }
     let out = list.iter().find(|c| {
-        c.stage
+        c.info
+            .stage
             .compare_exchange(STAGE_NEW, STAGE_OUT, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     });
@@ -621,9 +668,11 @@ fn make_room(list: &[Conn]) -> bool {
     out.is_some()
 }
 
-/// The connection showed the token (or the right PIN): it no longer gives way.
-fn known(stage: &AtomicU8) {
-    let _ = stage.compare_exchange(STAGE_NEW, STAGE_KNOWN, Ordering::SeqCst, Ordering::SeqCst);
+/// The connection showed a phone's key (or the right PIN): it no longer gives way.
+fn known(info: &Info) {
+    let _ = info
+        .stage
+        .compare_exchange(STAGE_NEW, STAGE_KNOWN, Ordering::SeqCst, Ordering::SeqCst);
 }
 
 /// One read within `p`. None: the client closed, the socket failed or the time is up.
@@ -634,31 +683,27 @@ fn read_in(s: &mut TcpStream, buf: &mut [u8], p: &mut Patience) -> Option<usize>
     Some(n)
 }
 
-/// The key in force, after any replacement T0 sent.
+/// The key in force, after any newer one T0 sent.
 fn current_key(a: &mut Auth) -> &DeckKey {
     while let Ok(k) = a.rx.try_recv() {
-        // Regenerate (a new token) reopens pairing; the PIN T0 hands back after a lockout
-        // (same token) must not.
-        if k.token != a.key.token {
-            a.gate = PinGate::default();
+        if k.rev > a.key.rev {
+            a.key = k;
         }
-        a.key = k;
     }
     &a.key
 }
 
-/// A fresh PIN in force, saved, and shown by T0; the token stays.
-fn replace_pin(shared: &Shared, a: &mut Auth) {
-    let Some(pin) = deck_key::fresh_pin() else {
-        return;
-    };
-    a.key.pin = pin;
-    if let Some(dir) = &shared.cfg.key_dir {
-        if let Err(e) = deck_key::save(dir, &a.key) {
-            log!("deck: key not saved: {}", e.kind());
-        }
-    }
+/// Changes the key in force and the saved one; T0 hears of it and shows it.
+fn change_key(shared: &Shared, a: &mut Auth, change: impl FnOnce(&mut DeckKey)) {
+    a.key = deck_key::update(shared.cfg.key_dir.as_deref(), current_key(a), change);
     post_event(AppEvent::Deck(DeckEvent::Key(a.key.clone())));
+}
+
+/// A fresh PIN in force; the paired phones stay.
+fn replace_pin(shared: &Shared, a: &mut Auth) {
+    if let Some(pin) = deck_key::fresh_pin() {
+        change_key(shared, a, |k| k.pin = pin);
+    }
 }
 
 /// Asks the owner about a phone with the right PIN and waits on this phone's own thread; the
@@ -681,27 +726,28 @@ fn ask_owner(shared: &Shared, phone: &'static str) -> PairAnswer {
     })
 }
 
-/// POST /pair: 403 while pairing is closed; then the PIN gate, whose fifth wrong PIN locks it for
-/// a minute and replaces the PIN; then the owner's answer, 409 when it is not yes.
+/// `Open::Pair`: 403 while pairing is closed; then the PIN gate, whose fifth wrong PIN locks it
+/// for a minute and replaces the PIN; then the owner's answer, 409 when it is not yes; then a key
+/// of its own for this phone, 423 when there are `MAX_PHONES` already.
 fn pair(
-    s: &mut TcpStream,
+    ws: &mut Sealed,
     shared: &Shared,
-    head: &http::Head<'_>,
-    first: &[u8],
-    stage: &AtomicU8,
-) -> (u16, bool) {
-    let body = match read_body(s, head, first, MAX_PAIR_BODY) {
-        Ok(b) => b,
-        Err(status) => return (status, false),
-    };
+    info: &Info,
+    name: &'static str,
+    pin: &str,
+    old: Option<&str>,
+) -> u16 {
     let now = shared.started.elapsed().as_millis() as u64;
     if now >= shared.pair_until.load(Ordering::SeqCst) {
-        return (403, false);
+        return 403;
     }
     let result = {
         let mut a = lock(&shared.auth);
-        let pin = current_key(&mut a).pin.clone();
-        let r = a.gate.check(&body, pin.as_bytes(), now);
+        if shared.new_code.swap(false, Ordering::SeqCst) {
+            a.gate = PinGate::default();
+        }
+        let right = current_key(&mut a).pin.clone();
+        let r = a.gate.check(pin.as_bytes(), right.as_bytes(), now);
         if r == (Pair::Locked { rotate: true }) {
             log!("deck: pairing locked, new PIN");
             replace_pin(shared, &mut a);
@@ -709,51 +755,32 @@ fn pair(
         r
     };
     if result != Pair::Ok {
-        return (result.status(), false);
+        return result.status();
     }
-    known(stage);
-    let answer = ask_owner(shared, pairing::phone_name(head.header("user-agent")));
+    known(info);
+    let answer = ask_owner(shared, name);
     log!("deck: pairing answered {answer:?}");
-    let token = {
-        let mut a = lock(&shared.auth);
-        let token = current_key(&mut a).token.clone();
-        if answer == PairAnswer::Deny {
+    let mut a = lock(&shared.auth);
+    match answer {
+        PairAnswer::Allow => {}
+        PairAnswer::Deny => {
             replace_pin(shared, &mut a);
+            return 409;
         }
-        token
+        PairAnswer::Later => return 409,
+    }
+    let mut phone = None;
+    change_key(shared, &mut a, |k| {
+        phone = k.pair(name, old, unix_now_ms() / 1000);
+    });
+    drop(a);
+    let Some(p) = phone else {
+        return 423;
     };
-    if answer != PairAnswer::Allow {
-        return (409, false);
-    }
-    // Only a phone that belongs here keeps "Turn off when idle" from its work.
     activity(shared);
-    let body = format!("{{\"url\":\"/{token}/\"}}");
-    let h = response_head(200, "application/json", body.len() as u64, &[]);
-    let _ = s.write_all(h.as_bytes());
-    let _ = s.write_all(body.as_bytes());
-    (200, true)
-}
-
-/// A small request body (at most `max` bytes, Content-Length required).
-fn read_body(
-    s: &mut TcpStream,
-    head: &http::Head<'_>,
-    first: &[u8],
-    max: u64,
-) -> Result<Vec<u8>, u16> {
-    let len = head.content_length().ok_or(411u16)?;
-    if len > max {
-        return Err(413);
-    }
-    let mut body = first[..first.len().min(len as usize)].to_vec();
-    let mut patience = Patience::whole(READ_TIMEOUT, Instant::now());
-    while (body.len() as u64) < len {
-        let mut b = [0u8; 64];
-        let want = (len as usize - body.len()).min(b.len());
-        let n = read_in(s, &mut b[..want], &mut patience).ok_or(400u16)?;
-        body.extend_from_slice(&b[..n]);
-    }
-    Ok(body)
+    let first = serde_json::json!({ "code": 200, "id": p.id, "key": p.key }).to_string();
+    let _ = ws.send(tungstenite::Message::Text(first.into()));
+    200
 }
 
 /// Takes one of `cap` slots; the guard gives it back.
@@ -933,80 +960,35 @@ fn apps_cmd(shared: &Shared, c: AppsCmd) -> u16 {
     200
 }
 
-/// GET /<token>/icon/<key>: an Apps tab icon, cached for good under its key; 404 when the PC
-/// has none (the phone shows the app's letter).
-fn icon(s: &mut TcpStream, shared: &Shared, key: &str) -> (u16, bool) {
-    let png = apps_index(shared).icons.get(key).cloned();
-    match png {
-        Some(bytes) => {
-            let h = response_head_cache(
-                200,
-                "image/png",
-                bytes.len() as u64,
-                "private, max-age=31536000, immutable",
-                &[],
-            );
-            let _ = s.write_all(h.as_bytes());
-            let _ = s.write_all(&bytes);
-            (200, true)
+/// A picture a phone asked for on its Remote socket: the current cover by its generation, or
+/// an Apps tab icon by its key. Empty when there is none (any more).
+fn picture(shared: &Shared, p: &proto::Pic) -> Arc<[u8]> {
+    let none = || Arc::from(&[][..]);
+    match p {
+        proto::Pic::Icon(key) => apps_index(shared)
+            .icons
+            .get(key)
+            .map_or_else(none, |b| Arc::from(&b[..])),
+        proto::Pic::Art(want) => {
+            let mut g = lock(&shared.art);
+            while let Ok(a) = g.1.try_recv() {
+                g.0 = a;
+            }
+            match &g.0 {
+                Some((gen, bytes)) if gen == want => bytes.clone(),
+                _ => none(),
+            }
         }
-        None => (404, false),
     }
-}
-
-/// GET /<token>/art?v=<gen>: the current cover, cached for good under its generation; 404
-/// (not cached) when there is none or the generation moved on.
-fn art(s: &mut TcpStream, shared: &Shared, query: &str) -> (u16, bool) {
-    let want: Option<u64> = query.strip_prefix("v=").and_then(|g| g.parse().ok());
-    let cur = {
-        let mut g = lock(&shared.art);
-        while let Ok(a) = g.1.try_recv() {
-            g.0 = a;
-        }
-        g.0.clone()
-    };
-    match cur {
-        Some((gen, bytes)) if Some(gen) == want => {
-            let h = response_head_cache(
-                200,
-                "image/bmp",
-                bytes.len() as u64,
-                "private, max-age=31536000, immutable",
-                &[],
-            );
-            let _ = s.write_all(h.as_bytes());
-            let _ = s.write_all(&bytes);
-            (200, true)
-        }
-        _ => (404, false),
-    }
-}
-
-fn pair_page(s: &mut TcpStream) -> (u16, bool) {
-    let h = response_head(
-        200,
-        "text/html; charset=utf-8",
-        PAIR_PAGE.len() as u64,
-        &[
-            (
-                "Content-Security-Policy",
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'",
-            ),
-            ("X-Frame-Options", "DENY"),
-        ],
-    );
-    let _ = s.write_all(h.as_bytes());
-    let _ = s.write_all(PAIR_PAGE);
-    (200, true)
 }
 
 /// An HTTP response head. Pure.
-pub fn response_head(status: u16, content_type: &str, len: u64, extra: &[(&str, &str)]) -> String {
+fn response_head(status: u16, content_type: &str, len: u64, extra: &[(&str, &str)]) -> String {
     response_head_cache(status, content_type, len, "no-store", extra)
 }
 
-/// `response_head` with its own Cache-Control (the artwork is cached; nothing else is). Pure.
-pub fn response_head_cache(
+/// `response_head` with its own Cache-Control (the page's files are revalidated). Pure.
+fn response_head_cache(
     status: u16,
     content_type: &str,
     len: u64,
@@ -1016,17 +998,9 @@ pub fn response_head_cache(
     let reason = match status {
         200 => "OK",
         304 => "Not Modified",
-        202 => "Accepted",
-        101 => "Switching Protocols",
         400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
-        409 => "Conflict",
-        411 => "Length Required",
-        413 => "Content Too Large",
-        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
@@ -1046,34 +1020,6 @@ pub fn response_head_cache(
     h
 }
 
-/// `Content-Disposition` for a shared file: an ASCII fallback plus the UTF-8 name (RFC 6266 /
-/// 5987). Pure.
-pub fn content_disposition(name: &str) -> String {
-    let ascii: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let mut enc = String::new();
-    for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {
-            enc.push(b as char);
-        } else {
-            enc.push_str(&format!("%{b:02X}"));
-        }
-    }
-    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{enc}")
-}
-
-fn status_of(e: HttpError) -> u16 {
-    e.status()
-}
-
 fn reply(s: &mut TcpStream, status: u16) {
     let body = format!("{status}\n");
     let _ = s.write_all(
@@ -1091,7 +1037,7 @@ fn activity(shared: &Shared) {
     }
 }
 
-fn serve(mut s: TcpStream, shared: &Shared, stage: &AtomicU8) {
+fn serve(mut s: TcpStream, shared: &Shared, info: &Info) {
     let mut buf = vec![0u8; http::MAX_HEAD_BYTES];
     let mut have = 0;
     let mut patience = Patience::whole(READ_TIMEOUT, Instant::now());
@@ -1102,10 +1048,8 @@ fn serve(mut s: TcpStream, shared: &Shared, stage: &AtomicU8) {
         have += n;
         match http::parse_head(&buf[..have]) {
             Ok(None) => continue,
-            Ok(Some((head, body_at))) => {
-                break route(&mut s, shared, &head, &buf[body_at..have], stage)
-            }
-            Err(e) => break (status_of(e), false),
+            Ok(Some((head, _))) => break route(&mut s, shared, &head, info),
+            Err(e) => break (e.status(), false),
         }
     };
     if !done {
@@ -1115,8 +1059,7 @@ fn serve(mut s: TcpStream, shared: &Shared, stage: &AtomicU8) {
     linger(&mut s);
 }
 
-/// Ends a connection so the client reads the answer even when the request was refused before
-/// its body was read: stop writing, then read and drop what is still coming (bounded in
+/// Ends a connection so the client reads the answer even when it is still sending: stop writing, then read and drop what is still coming (bounded in
 /// bytes and time), then close. A plain close with unread data would reset the connection.
 fn linger(s: &mut TcpStream) {
     let _ = s.shutdown(Shutdown::Write);
@@ -1131,83 +1074,73 @@ fn linger(s: &mut TcpStream) {
     }
 }
 
-/// Serves one parsed request. Returns (status, the response was already written).
-fn route(
-    s: &mut TcpStream,
-    shared: &Shared,
-    head: &http::Head<'_>,
-    body: &[u8],
-    stage: &AtomicU8,
-) -> (u16, bool) {
+/// Serves one parsed request: a file of the page, or a connection. Returns (status, the
+/// response was already written).
+fn route(s: &mut TcpStream, shared: &Shared, head: &http::Head<'_>, info: &Info) -> (u16, bool) {
     // A website cannot reach the remote through the owner's own browser under its own name.
-    if !pairing::host_ok(head.header("host"), &shared.host) {
+    if !pairing::host_ok(head.header("host"), &shared.host) || !head.query.is_empty() {
         return (400, false);
     }
-    // Without the token only the PIN page and the pairing call exist.
-    match (head.method, head.path) {
-        (Method::Get, "/") if head.query.is_empty() => return pair_page(s),
-        (Method::Post, "/pair") if head.query.is_empty() => {
-            return pair(s, shared, head, body, stage)
-        }
-        _ => {}
+    if head.path == "/ws" {
+        return socket(s, shared, head, info);
     }
-    // A wrong or missing token looks exactly like a missing page.
-    let Some((token, tail)) = http::split_token(head.path) else {
-        return (404, false);
+    match ASSETS.iter().find(|a| a.path == head.path) {
+        Some(a) => asset(s, shared, head, a),
+        None => (404, false),
+    }
+}
+
+/// GET /ws: opens the sealed connection and serves what the phone says it is for. Until it has
+/// shown a paired phone's key (or, to pair, the right PIN) it is a stranger's.
+fn socket(s: &mut TcpStream, shared: &Shared, head: &http::Head<'_>, info: &Info) -> (u16, bool) {
+    let ws = match upgrade(s, head) {
+        Ok(ws) => ws,
+        Err(0) => return (101, true),
+        Err(status) => return (status, false),
     };
-    let ok = {
+    let _ = s.set_read_timeout(Some(READ_TIMEOUT));
+    let Some(hello) = seal::greet(ws) else {
+        return (101, true);
+    };
+    let phone = hello.phone;
+    info.phone.store(phone, Ordering::SeqCst);
+    let key = if phone == seal::NOBODY {
+        Some([0; 32])
+    } else {
         let mut a = lock(&shared.auth);
-        http::token_eq(token.as_bytes(), current_key(&mut a).token.as_bytes())
+        current_key(&mut a).phone(phone).and_then(|p| p.secret())
     };
-    if !ok {
-        return (404, false);
-    }
-    known(stage);
-    activity(shared);
-    // The page sends a query string only for the artwork's generation and the speaker's
-    // `mute=1`; refusing every other leaves nothing to interpret.
-    if let (Method::Get, Some(k)) = (head.method, tail.strip_prefix("/icon/")) {
-        return if head.query.is_empty() && super::apps::key_ok(k) {
-            icon(s, shared, k)
-        } else {
-            (400, false)
-        };
-    }
-    if (head.method, tail) == (Method::Get, "/art") {
-        return if remote::art_query_ok(head.query) {
-            art(s, shared, head.query)
-        } else {
-            (400, false)
-        };
-    }
-    if (head.method, tail) == (Method::Get, "/ws/audio") {
-        return match audio::parse_query(head.query) {
-            Some(mute) => audio_session(s, shared, head, stage, mute),
-            None => (400, false),
-        };
-    }
-    if !head.query.is_empty() {
-        return (400, false);
-    }
-    if head.method == Method::Get {
-        if let Some(a) = ASSETS.iter().find(|a| a.path == tail) {
-            return asset(s, shared, head, a);
+    let Some((mut ws, open)) = hello.finish(key) else {
+        log!("deck: connection refused");
+        return (101, true);
+    };
+    let code = match (phone, open) {
+        (seal::NOBODY, Open::Pair { pin, old }) => {
+            let name = pairing::phone_name(head.header("user-agent"));
+            pair(&mut ws, shared, info, name, &pin, old.as_deref())
         }
-    }
-    match (head.method, tail) {
-        (Method::Get, "/ws/remote") => remote_session(s, shared, head, stage),
-        (Method::Get, "/ws/mirror") => mirror_session(s, shared, head, stage),
-        (Method::Get, "/ws") => match Slot::take(&shared.ws_open, MAX_WS) {
-            Some(_slot) => {
-                stage.store(STAGE_SOCKET, Ordering::SeqCst);
-                websocket(s, shared, head)
+        (seal::NOBODY, _) | (_, Open::Pair { .. }) => 400,
+        (_, open) => {
+            known(info);
+            activity(shared);
+            match open {
+                Open::Remote {} => remote_session(&mut ws, shared, info, phone),
+                Open::Pad {} => pad_session(&mut ws, shared, info),
+                Open::Mirror {} => mirror_session(&mut ws, shared, info),
+                Open::Audio { mute } => audio_session(&mut ws, shared, info, mute),
+                Open::Upload { name, size } => upload(&mut ws, shared, &name, size),
+                Open::File { id } => download(&mut ws, shared, id),
+                Open::Pair { .. } => 400,
             }
-            None => (503, false),
-        },
-        (Method::Post, "/upload") => upload(s, shared, head, body),
-        (Method::Get, t) if t.starts_with("/file/") => download(s, shared, &t[6..]),
-        _ => (404, false),
+        }
+    };
+    if code != 200 {
+        let _ = ws.code(code);
     }
+    let _ = ws.close(None);
+    let _ = ws.flush();
+    log!("deck: connection ended code={code}");
+    (101, true)
 }
 
 /// One embedded Remote file, or 304 when the phone's copy is current. The page's policy lets
@@ -1221,9 +1154,9 @@ fn asset(s: &mut TcpStream, shared: &Shared, head: &http::Head<'_>, a: &Asset) -
     });
     let csp;
     let mut extra = vec![("ETag", etag.as_str())];
-    if a.path == "/" {
+    if a.mime.starts_with("text/html") {
         csp = format!(
-            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://{}; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
+            "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://{}; img-src 'self' data: blob:; manifest-src 'self'; worker-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'",
             shared.host
         );
         extra.push(("Content-Security-Policy", &csp));
@@ -1250,232 +1183,47 @@ fn with_files<T>(shared: &Shared, f: impl FnOnce(&[SharedFile]) -> T) -> T {
     f(&g.0)
 }
 
-/// An offered file by its id: an id never offered, withdrawn (Clear) or whose file is gone is
-/// 404.
-fn download(s: &mut TcpStream, shared: &Shared, id: &str) -> (u16, bool) {
-    let Some(id) = file_id(id) else {
-        return (404, false);
-    };
-    let Some(file) = with_files(shared, |f| f.iter().find(|f| f.id == id).cloned()) else {
-        return (404, false);
-    };
-    let Ok(mut f) = std::fs::File::open(&file.path) else {
-        return (404, false);
-    };
-    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let cd = content_disposition(&file.name);
-    let h = response_head(
-        200,
-        "application/octet-stream",
-        len,
-        &[("Content-Disposition", &cd)],
-    );
-    if s.write_all(h.as_bytes()).is_ok() {
-        let _ = std::io::copy(&mut (&mut f).take(len), s);
-    }
-    (200, true)
-}
-
-/// `/file/<id>`'s id: 1 to 10 ASCII digits, a u32 above 0. Pure.
-fn file_id(s: &str) -> Option<u32> {
-    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u32>().ok().filter(|&n| n > 0)
-}
-
-/// Streams a multipart upload to the upload folder: every part with a filename becomes a file
-/// there, marked as from the web; nothing is held in memory beyond one read buffer. A request
-/// that fails leaves none of its files behind, so the phone can simply send it again. The
-/// answer names the saved files (a name taken already gets " (2)").
-fn upload(s: &mut TcpStream, shared: &Shared, head: &http::Head<'_>, first: &[u8]) -> (u16, bool) {
-    let Some(len) = head.content_length() else {
-        return (411, false);
-    };
-    let cap = shared.cfg.upload_cap;
-    // The multipart framing adds a little to the files themselves.
-    if len > cap.saturating_add(64 * 1024) {
-        return (413, false);
-    }
-    let Some(boundary) = head.header("content-type").and_then(multipart::boundary) else {
-        return (400, false);
-    };
-    let dir = &shared.cfg.upload_dir;
-    if std::fs::create_dir_all(dir).is_err() {
-        return (503, false);
-    }
-    let mut parser = Multipart::new(boundary);
-    let mut up = Upload {
-        dir,
-        cap,
-        written: 0,
-        file: None,
-        saved: Vec::new(),
-        error: None,
-    };
-    let mut remaining = len;
-    let mut feed = |chunk: &[u8], up: &mut Upload<'_>| -> bool {
-        let r = parser.feed(chunk, &mut |e| up.on(e));
-        if r.is_err() {
-            up.fail(400);
+/// `Open::File`: an offered file by its id; one never offered, withdrawn (Clear) or gone is 404.
+fn download(ws: &mut Sealed, shared: &Shared, id: u32) -> u16 {
+    match with_files(shared, |f| f.iter().find(|f| f.id == id).cloned()) {
+        Some(file) => {
+            let code = files::send(ws, &file);
+            log!("deck: file sent code={code}");
+            // The answer went first; a file that broke off just ends.
+            200
         }
-        up.error.is_none()
-    };
-    let take = (first.len() as u64).min(remaining) as usize;
-    remaining -= take as u64;
-    let mut ok = feed(&first[..take], &mut up);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut patience = Patience::moving(READ_TIMEOUT, MOVE_BYTES, Instant::now());
-    while ok && remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        match read_in(s, &mut buf[..want], &mut patience) {
-            None => {
-                up.fail(400);
-                ok = false;
-            }
-            Some(n) => {
-                remaining -= n as u64;
-                ok = feed(&buf[..n], &mut up);
-            }
-        }
-    }
-    if ok && parser.finish().is_err() {
-        up.fail(400);
-    }
-    if let Some(status) = up.error {
-        up.abandon();
-        post_event(AppEvent::Deck(DeckEvent::UploadFailed));
-        log!("deck: upload refused status={status}");
-        return (status, false);
-    }
-    let count = up.saved.len();
-    let files: Vec<serde_json::Value> = up
-        .saved
-        .iter()
-        .map(|(_, name, bytes)| serde_json::json!({ "name": name, "bytes": bytes }))
-        .collect();
-    let body = serde_json::json!({ "saved": count, "files": files }).to_string();
-    for (_, name, bytes) in up.saved.drain(..) {
-        post_event(AppEvent::Deck(DeckEvent::Uploaded { name, bytes }));
-    }
-    log!("deck: upload files={count} bytes={}", up.written);
-    let h = response_head(200, "application/json", body.len() as u64, &[]);
-    let _ = s.write_all(h.as_bytes());
-    let _ = s.write_all(body.as_bytes());
-    (200, true)
-}
-
-struct Upload<'a> {
-    dir: &'a Path,
-    cap: u64,
-    written: u64,
-    /// The part being written: its path, name, size and file.
-    file: Option<(PathBuf, String, u64, std::fs::File)>,
-    /// The parts written completely: path, name, size.
-    saved: Vec<(PathBuf, String, u64)>,
-    error: Option<u16>,
-}
-
-impl Upload<'_> {
-    fn on(&mut self, e: Event<'_>) {
-        if self.error.is_some() {
-            return;
-        }
-        match e {
-            Event::Start { filename: None } => {}
-            Event::Start {
-                filename: Some(raw),
-            } => {
-                let Some(name) = http::sanitise_filename(&raw) else {
-                    self.fail(400);
-                    return;
-                };
-                match create_unique(self.dir, &name) {
-                    Some((path, name, f)) => self.file = Some((path, name, 0, f)),
-                    None => self.fail(503),
-                }
-            }
-            Event::Data(d) => {
-                self.written += d.len() as u64;
-                if self.written > self.cap {
-                    self.fail(413);
-                    return;
-                }
-                if let Some((_, _, n, f)) = &mut self.file {
-                    *n += d.len() as u64;
-                    if f.write_all(d).is_err() {
-                        self.fail(503);
-                    }
-                }
-            }
-            Event::End => {
-                if let Some((path, name, n, f)) = self.file.take() {
-                    drop(f);
-                    mark_from_web(&path);
-                    self.saved.push((path, name, n));
-                }
-            }
-        }
-    }
-
-    fn fail(&mut self, status: u16) {
-        if self.error.is_none() {
-            self.error = Some(status);
-        }
-    }
-
-    /// A refused upload leaves nothing behind: the open part and the parts already written
-    /// are deleted.
-    fn abandon(&mut self) {
-        if let Some((path, _, _, f)) = self.file.take() {
-            drop(f);
-            let _ = std::fs::remove_file(path);
-        }
-        for (path, _, _) in self.saved.drain(..) {
-            let _ = std::fs::remove_file(path);
-        }
+        None => 404,
     }
 }
 
-/// The mark browsers give downloads (Zone 3, the Internet): SmartScreen and Office's Protected
-/// View then warn before a received program or document runs. A volume without alternate
-/// streams (FAT, exFAT) leaves the file unmarked.
-fn mark_from_web(path: &Path) {
-    let mut zone = path.as_os_str().to_owned();
-    zone.push(":Zone.Identifier");
-    let _ = std::fs::write(zone, "[ZoneTransfer]\r\nZoneId=3\r\n");
-}
-
-/// Creates `name` in `dir`, or "name (2)" and so on when it exists; never overwrites.
-fn create_unique(dir: &Path, name: &str) -> Option<(PathBuf, String, std::fs::File)> {
-    for n in 1..1000u32 {
-        let candidate = if n == 1 {
-            name.to_string()
-        } else {
-            http::with_suffix(name, n)
-        };
-        let path = dir.join(&candidate);
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(f) => return Some((path, candidate, f)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return None,
+/// `Open::Upload`: one file into the upload folder, marked as from the web. The last message
+/// names the saved file; one that fails leaves nothing behind, so the phone can send it again.
+fn upload(ws: &mut Sealed, shared: &Shared, name: &str, size: u64) -> u16 {
+    let cfg = &shared.cfg;
+    match files::receive(ws, &cfg.upload_dir, name, size, cfg.upload_cap) {
+        Ok(name) => {
+            log!("deck: upload bytes={size}");
+            let done = serde_json::json!({ "code": 200, "name": name }).to_string();
+            let _ = ws.send(tungstenite::Message::Text(done.into()));
+            post_event(AppEvent::Deck(DeckEvent::Uploaded { name, bytes: size }));
+            200
+        }
+        Err(code) => {
+            post_event(AppEvent::Deck(DeckEvent::UploadFailed));
+            log!("deck: upload refused status={code}");
+            code
         }
     }
-    None
 }
 
 /// The WebSocket upgrade (RFC 6455 §4.2), answered from the head our strict parser accepted;
-/// tungstenite then reads and writes the frames (inbound messages at most `max_in` bytes).
+/// tungstenite then reads and writes the frames (inbound messages at most `seal::MAX_OPEN` bytes
+/// until the phone has shown its key).
 /// Err(status) when the request is not a valid upgrade from this page; Err(0) when the answer
 /// was already written but the socket broke.
 fn upgrade(
     s: &mut TcpStream,
     head: &http::Head<'_>,
-    max_in: usize,
 ) -> Result<tungstenite::WebSocket<TcpStream>, u16> {
     let upgrade = head
         .header("upgrade")
@@ -1486,7 +1234,7 @@ fn upgrade(
     });
     let version = head.header("sec-websocket-version") == Some("13");
     let key = head.header("sec-websocket-key").filter(|k| k.len() == 24);
-    // A page on another site cannot know the token; the Origin check is a second fence.
+    // A page on another site has no phone's key; the Origin check is a second fence.
     let origin_ok = match (head.header("origin"), head.header("host")) {
         (Some(o), Some(h)) => o.strip_prefix("http://") == Some(h),
         (None, _) => true,
@@ -1507,10 +1255,10 @@ fn upgrade(
     };
     let config = tungstenite::protocol::WebSocketConfig::default()
         // A Remote socket may take one long Send; its read buffer stays small all the same.
-        .read_buffer_size(max_in.clamp(256, 4096))
+        .read_buffer_size(4096)
         .write_buffer_size(0)
-        .max_message_size(Some(max_in))
-        .max_frame_size(Some(max_in));
+        .max_message_size(Some(seal::MAX_OPEN))
+        .max_frame_size(Some(seal::MAX_OPEN));
     Ok(tungstenite::WebSocket::from_raw_socket(
         stream,
         tungstenite::protocol::Role::Server,
@@ -1518,26 +1266,27 @@ fn upgrade(
     ))
 }
 
-/// The trackpad and remote WebSocket.
-fn websocket(s: &mut TcpStream, shared: &Shared, head: &http::Head<'_>) -> (u16, bool) {
-    let mut ws = match upgrade(s, head, MAX_WS_MESSAGE) {
-        Ok(ws) => ws,
-        Err(0) => return (101, true),
-        Err(status) => return (status, false),
+/// `Open::Pad`: the trackpad.
+fn pad_session(ws: &mut Sealed, shared: &Shared, info: &Info) -> u16 {
+    let Some(_slot) = Slot::take(&shared.ws_open, MAX_WS) else {
+        return 503;
     };
+    info.stage.store(STAGE_SOCKET, Ordering::SeqCst);
+    ws.set_max(MAX_PAD);
+    if ws.code(200).is_err() {
+        return 200;
+    }
     post_event(AppEvent::Deck(DeckEvent::Client(true)));
     log!("deck: phone connected");
-    ws_loop(&mut ws, shared);
-    let _ = ws.close(None);
-    let _ = ws.flush();
+    ws_loop(ws, shared);
     post_event(AppEvent::Deck(DeckEvent::Client(false)));
     log!("deck: phone disconnected");
-    (101, true)
+    200
 }
 
 /// The trackpad socket's session; when it ends, any button the phone still held is released
 /// and a scripted run logs how many frames it did not inject.
-fn ws_loop(ws: &mut tungstenite::WebSocket<TcpStream>, shared: &Shared) {
+fn ws_loop(ws: &mut Sealed, shared: &Shared) {
     let mut held = Held::default();
     let mut frames = 0u32;
     pad_loop(ws, shared, &mut held, &mut frames);
@@ -1549,12 +1298,7 @@ fn ws_loop(ws: &mut tungstenite::WebSocket<TcpStream>, shared: &Shared) {
     }
 }
 
-fn pad_loop(
-    ws: &mut tungstenite::WebSocket<TcpStream>,
-    shared: &Shared,
-    held: &mut Held,
-    frames: &mut u32,
-) {
+fn pad_loop(ws: &mut Sealed, shared: &Shared, held: &mut Held, frames: &mut u32) {
     use tungstenite::Message;
     let mut pad = Coalescer::default();
     let ms = |shared: &Shared| shared.started.elapsed().as_millis() as u64;
@@ -1648,59 +1392,68 @@ fn ws_would_block(e: &tungstenite::Error) -> bool {
     matches!(e, tungstenite::Error::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
 }
 
-/// GET /<token>/ws/remote (Remote Phase 1): Pilox Remote's socket, on this connection's own
-/// thread. It waits on the socket (a message, the phone leaving, room to write again), its
-/// wake event (T0 queued a message for the tab the phone has open, or dropped it) and the
-/// server's stop, with a timeout that ends a phone gone quiet. T0 builds a tab's state only
-/// while a socket has that tab open; the page closes its socket while it is hidden.
-fn remote_session(
-    s: &mut TcpStream,
-    shared: &Shared,
-    head: &http::Head<'_>,
-    stage: &AtomicU8,
-) -> (u16, bool) {
+/// `Open::Remote` (Remote Phase 1): Pilox Remote's socket, on this connection's own thread. It
+/// waits on the socket (a message, the phone leaving, room to write again), its wake event (T0
+/// queued a message for the tab the phone has open, or dropped it) and the server's stop, with a
+/// timeout that ends a phone gone quiet. T0 builds a tab's state only while a socket has that
+/// tab open; the page closes its socket while it is hidden.
+fn remote_session(ws: &mut Sealed, shared: &Shared, info: &Info, phone: u64) -> u16 {
     let Some(_slot) = Slot::take(&shared.remote_open, MAX_REMOTE) else {
-        return (503, false);
+        return 503;
     };
     let (Ok(sock_ev), Ok(wake)) = (KEvent::new(false), KEvent::new(false)) else {
-        return (503, false);
+        return 503;
     };
-    stage.store(STAGE_SOCKET, Ordering::SeqCst);
-    let mut ws = match upgrade(s, head, proto::MAX_FRAME) {
-        Ok(ws) => ws,
-        Err(0) => return (101, true),
-        Err(status) => return (status, false),
-    };
-    if net::signal_on_rw(ws.get_ref(), &sock_ev).is_err() {
-        return (101, true);
-    }
+    info.stage.store(STAGE_SOCKET, Ordering::SeqCst);
+    ws.set_max(proto::MAX_FRAME);
     let wake = Arc::new(wake);
     let tab = Arc::new(AtomicU8::new(proto::NO_TAB));
     let (tx, rx) = mpsc::sync_channel::<Arc<str>>(SUB_QUEUE);
     let sub = Sub {
+        phone,
         tx,
         wake: wake.clone(),
         tab: tab.clone(),
     };
-    if shared.sub_reg.send(sub).is_err() {
-        return (101, true);
+    info.remote.store(true, Ordering::SeqCst);
+    if net::signal_on_rw(ws.get_ref(), &sock_ev).is_err()
+        || shared.sub_reg.send(sub).is_err()
+        || ws.code(200).is_err()
+    {
+        return 200;
     }
+    note_seen(shared, phone);
     post_event(AppEvent::Deck(DeckEvent::Client(true)));
     log!("deck: remote connected");
-    let end = remote_loop(&mut ws, shared, [&sock_ev, &wake], &rx, &tab);
+    let end = remote_loop(ws, shared, [&sock_ev, &wake], &rx, &tab);
     tab.store(TAB_GONE, Ordering::SeqCst);
     if let Some(b) = end.bye() {
         let _ = ws.send(tungstenite::Message::Text(proto::bye(b).into()));
     }
-    let _ = ws.close(None);
-    let _ = ws.flush();
     post_event(AppEvent::Deck(DeckEvent::Client(false)));
     log!("deck: remote disconnected ({})", end.name());
-    (101, true)
+    200
+}
+
+/// Settings › Remote says when each phone was last here: written once a day at most.
+fn note_seen(shared: &Shared, phone: u64) {
+    const DAY: i64 = 24 * 60 * 60;
+    let now = unix_now_ms() / 1000;
+    let mut a = lock(&shared.auth);
+    if current_key(&mut a)
+        .phone(phone)
+        .is_some_and(|p| now / DAY != p.seen / DAY)
+    {
+        change_key(shared, &mut a, |k| {
+            for p in k.phones.iter_mut().filter(|p| p.number() == phone) {
+                p.seen = now;
+            }
+        });
+    }
 }
 
 fn remote_loop(
-    ws: &mut tungstenite::WebSocket<TcpStream>,
+    ws: &mut Sealed,
     shared: &Shared,
     events: [&KEvent; 2],
     rx: &mpsc::Receiver<Arc<str>>,
@@ -1713,9 +1466,7 @@ fn remote_loop(
     // Messages the socket has not taken yet (a send that would block stays in tungstenite's
     // buffer until FD_WRITE); a phone that lets them pile up is cut off.
     let mut pending = 0usize;
-    let send = |ws: &mut tungstenite::WebSocket<TcpStream>, pending: &mut usize, m: &str| match ws
-        .send(Message::Text(m.into()))
-    {
+    let send = |ws: &mut Sealed, pending: &mut usize, m: Message| match ws.send(m) {
         Ok(()) => {
             *pending = 0;
             Ok(())
@@ -1771,13 +1522,20 @@ fn remote_loop(
                         Some(ClientMsg::Cmd { id, op, arg }) => {
                             Some(remote_reply(shared, id, &op, &arg))
                         }
+                        Some(ClientMsg::Pic { id, pic }) => {
+                            let m = [&id.to_le_bytes()[..], &picture(shared, &pic)].concat();
+                            if let Err(end) = send(ws, &mut pending, Message::Binary(m.into())) {
+                                return end;
+                            }
+                            None
+                        }
                         None => {
                             log!("deck: remote message refused");
                             None
                         }
                     };
                     if let Some(r) = reply {
-                        if let Err(end) = send(ws, &mut pending, &r) {
+                        if let Err(end) = send(ws, &mut pending, Message::Text(r.into())) {
                             return end;
                         }
                     }
@@ -1786,12 +1544,12 @@ fn remote_loop(
             WaitAny::Signaled(1) => loop {
                 match rx.try_recv() {
                     Ok(m) => {
-                        if let Err(end) = send(ws, &mut pending, &m) {
+                        if let Err(end) = send(ws, &mut pending, Message::Text((&*m).into())) {
                             return end;
                         }
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
-                    // T0 let go: a new token (Regenerate), or this phone fell behind.
+                    // T0 let go: this phone was removed, or it fell behind.
                     Err(mpsc::TryRecvError::Disconnected) => {
                         return if tab.load(Ordering::SeqCst) == TAB_GONE {
                             End::Behind
@@ -1812,80 +1570,64 @@ fn remote_loop(
     }
 }
 
-/// GET /<token>/ws/mirror (Step 9c): live screen mirroring on this connection's own thread.
-/// 403 while "Allow screen mirroring" is off, 409 while another phone watches. The capture
-/// and the encoder exist only inside the session; everything is released before the thread
-/// returns.
-fn mirror_session(
-    s: &mut TcpStream,
-    shared: &Shared,
-    head: &http::Head<'_>,
-    stage: &AtomicU8,
-) -> (u16, bool) {
+/// `Open::Mirror` (Step 9c): live screen mirroring on this connection's own thread. 403 while
+/// "Allow screen mirroring" is off, 409 while another phone watches. The capture and the encoder
+/// exist only inside the session; everything is released before the thread returns.
+fn mirror_session(ws: &mut Sealed, shared: &Shared, info: &Info) -> u16 {
     if !shared.allow_mirror.load(Ordering::SeqCst) {
-        return (403, false);
+        return 403;
     }
     let Some(_slot) = Slot::take(&shared.mirror_open, MAX_MIRROR) else {
-        return (409, false);
+        return 409;
     };
-    stage.store(STAGE_SOCKET, Ordering::SeqCst);
-    let mut ws = match upgrade(s, head, mirror::MAX_CONTROL) {
-        Ok(ws) => ws,
-        Err(0) => return (101, true),
-        Err(status) => return (status, false),
-    };
+    info.stage.store(STAGE_SOCKET, Ordering::SeqCst);
+    ws.set_max(mirror::MAX_CONTROL);
     // A stop pressed while nobody watched does not end this session.
     shared.mirror_stop.reset();
+    if ws.code(200).is_err() {
+        return 200;
+    }
     post_event(AppEvent::Deck(DeckEvent::Mirror(true)));
     let com = platform::ComMta::init();
-    let reason = mirror_loop(&mut ws, shared);
+    let reason = mirror_loop(ws, shared);
     platform::free_unused_libraries();
     drop(com);
-    let _ = ws.close(None);
-    let _ = ws.flush();
     post_event(AppEvent::Deck(DeckEvent::Mirror(false)));
     log!("deck: mirror ended ({reason})");
-    (101, true)
+    200
 }
 
-/// GET /<token>/ws/audio (Step 9c-audio): the PC's sound for the phone's speaker, on this
-/// connection's own thread. Same fences as the mirror (403 while "Allow screen mirroring" is
-/// off, 409 for a second listener). The loopback, the mute guard and COM exist only inside
-/// the session and are released before the thread returns. `mute` (`?mute=1`) mutes the PC's
-/// speakers from the first packet; plain `/ws/audio` never touches them.
-fn audio_session(
-    s: &mut TcpStream,
-    shared: &Shared,
-    head: &http::Head<'_>,
-    stage: &AtomicU8,
-    mute: bool,
-) -> (u16, bool) {
+/// `Open::Audio` (Step 9c-audio): the PC's sound for the phone's speaker, on this connection's
+/// own thread. Same fences as the mirror (403 while "Allow screen mirroring" is off, 409 for a
+/// second listener). The loopback, the mute guard and COM exist only inside the session and are
+/// released before the thread returns. `mute` mutes the PC's speakers from the first packet;
+/// without it they are never touched.
+fn audio_session(ws: &mut Sealed, shared: &Shared, info: &Info, mute: bool) -> u16 {
     if !shared.allow_mirror.load(Ordering::SeqCst) {
-        return (403, false);
+        return 403;
     }
     let Some(_slot) = Slot::take(&shared.audio_open, audio::MAX_AUDIO) else {
-        return (409, false);
+        return 409;
     };
-    stage.store(STAGE_SOCKET, Ordering::SeqCst);
-    let mut ws = match upgrade(s, head, audio::MAX_CONTROL) {
-        Ok(ws) => ws,
-        Err(0) => return (101, true),
-        Err(status) => return (status, false),
-    };
+    info.stage.store(STAGE_SOCKET, Ordering::SeqCst);
+    ws.set_max(audio::MAX_CONTROL);
+    if ws.code(200).is_err() {
+        return 200;
+    }
     post_event(AppEvent::Deck(DeckEvent::Audio(true)));
     let com = platform::ComMta::init();
-    let (reason, failed) = audio_loop(&mut ws, shared, mute);
+    let (reason, failed) = audio_loop(ws, shared, mute);
     platform::free_unused_libraries();
     drop(com);
-    let frame = failed.then(|| tungstenite::protocol::CloseFrame {
-        code: tungstenite::protocol::frame::coding::CloseCode::Error,
-        reason: "".into(),
-    });
-    let _ = ws.close(frame);
-    let _ = ws.flush();
+    if failed {
+        let _ = ws.close(Some(tungstenite::protocol::CloseFrame {
+            code: tungstenite::protocol::frame::coding::CloseCode::Error,
+            reason: "".into(),
+        }));
+    }
     post_event(AppEvent::Deck(DeckEvent::Audio(false)));
     log!("deck: audio ended ({reason})");
-    (101, true)
+    200
 }
 
 /// How long a session waits before reopening the loopback after the device went away.
@@ -1898,11 +1640,7 @@ const AUDIO_POLL_MS: u32 = 10;
 /// queued: while tungstenite still holds a packet the socket could not take, new packets are
 /// dropped, so a slow phone hears a gap instead of growing latency. Returns the reason and
 /// whether it ended on an error (close code 1011).
-fn audio_loop(
-    ws: &mut tungstenite::WebSocket<TcpStream>,
-    shared: &Shared,
-    mut want_mute: bool,
-) -> (&'static str, bool) {
+fn audio_loop(ws: &mut Sealed, shared: &Shared, mut want_mute: bool) -> (&'static str, bool) {
     use tungstenite::{Error as WsError, Message};
     let would_block =
         |e: &WsError| matches!(e, WsError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock);
@@ -2110,7 +1848,7 @@ struct MirrorStats {
 /// The session: waits on the socket (acks, controls, close, room to write), the capture's
 /// frame event, the server's stop and the mirror stop. Frames go out under `Pacer`'s rules
 /// only; a still desktop sends nothing and the thread sleeps in the wait.
-fn mirror_loop(ws: &mut tungstenite::WebSocket<TcpStream>, shared: &Shared) -> &'static str {
+fn mirror_loop(ws: &mut Sealed, shared: &Shared) -> &'static str {
     use tungstenite::{Error as WsError, Message};
     let would_block =
         |e: &WsError| matches!(e, WsError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock);
@@ -2327,6 +2065,131 @@ fn touch(t: Touch, mon: PxRect, dragging: &mut bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::deck_key::Phone;
+    use seal::client::{connect, Refused};
+    use std::path::PathBuf;
+    use tungstenite::Message;
+
+    /// The phone every test server knows.
+    const PHONE: u64 = 0x0011_2233_4455_6677;
+    const KEY: seal::PhoneKey = [7; 32];
+    const REMOTE: &str = r#"{"open":"remote"}"#;
+    const PAIR: &str = r#"{"open":"pair","pin":"246810"}"#;
+
+    fn phone(id: u64) -> Phone {
+        Phone {
+            id: format!("{id:016x}"),
+            key: "07".repeat(32),
+            name: "iPhone".into(),
+            paired: 1,
+            seen: unix_now_ms() / 1000,
+        }
+    }
+
+    fn cfg(key_dir: Option<PathBuf>) -> DeckConfig {
+        DeckConfig {
+            addr: Ipv4Addr::LOCALHOST,
+            port: 0,
+            auto_lan: false,
+            adapter: String::new(),
+            upload_dir: std::env::temp_dir().join("pilox-deck-test-uploads"),
+            upload_cap: 200_000,
+            shared: Vec::new(),
+            key: DeckKey {
+                pin: "246810".into(),
+                phones: vec![phone(PHONE)],
+                rev: 1,
+            },
+            key_dir,
+            watch: false,
+            allow_mirror: true,
+            monitor: 0,
+            ask: |a| a.answer(PairAnswer::Allow),
+        }
+    }
+
+    fn start() -> Server {
+        Server::start(cfg(None)).unwrap()
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pilox-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    /// One plain request: the head and the body of the answer.
+    fn get(port: u16, req: &str) -> (String, Vec<u8>) {
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(req.as_bytes()).unwrap();
+        let mut all = Vec::new();
+        let _ = c.read_to_end(&mut all);
+        let at = all.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let body = all.split_off(at);
+        (String::from_utf8(all).unwrap(), body)
+    }
+
+    fn status(port: u16, req: &str) -> u16 {
+        get(port, req).0[9..12].parse().unwrap()
+    }
+
+    fn path(p: &str) -> String {
+        format!("GET {p} HTTP/1.1\r\n\r\n")
+    }
+
+    fn open(s: &Server, what: &str) -> Result<Sealed, Refused> {
+        connect(s.port(), PHONE, &KEY, what).map(|(c, _)| c)
+    }
+
+    /// Why the PC did not open it.
+    fn refused(s: &Server, what: &str) -> Refused {
+        open(s, what).map(|_| ()).expect_err(what)
+    }
+
+    fn pair_with(s: &Server, what: &str) -> Result<serde_json::Value, u16> {
+        match connect(s.port(), seal::NOBODY, &[0; 32], what) {
+            Ok((_, first)) => Ok(first),
+            Err(Refused::Code(c)) => Err(c),
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+
+    fn say(ws: &mut Sealed, m: &str) {
+        ws.send(Message::Text(m.into())).unwrap();
+    }
+
+    /// The next text message, or None once the PC closed.
+    fn next(ws: &mut Sealed) -> Option<String> {
+        loop {
+            match ws.read() {
+                Ok(Message::Text(t)) => return Some(t.to_string()),
+                Ok(Message::Close(_)) | Err(_) => return None,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// A Remote socket that has said hello.
+    fn remote(s: &Server) -> Sealed {
+        let mut ws = open(s, REMOTE).unwrap();
+        say(
+            &mut ws,
+            &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
+        );
+        assert!(next(&mut ws).unwrap().contains("welcome"));
+        ws
+    }
+
+    fn eventually(mut f: impl FnMut() -> bool) -> bool {
+        (0..200).any(|_| {
+            let ok = f();
+            if !ok {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            ok
+        })
+    }
 
     #[test]
     fn response_heads() {
@@ -2339,80 +2202,40 @@ mod tests {
         assert!(h.contains("X-A: 1\r\n"));
     }
 
-    fn cfg(key_dir: Option<PathBuf>) -> DeckConfig {
-        DeckConfig {
-            addr: Ipv4Addr::LOCALHOST,
-            port: 0,
-            auto_lan: false,
-            adapter: String::new(),
-            upload_dir: std::env::temp_dir().join("pilox-deck-test-uploads"),
-            upload_cap: 1024,
-            shared: Vec::new(),
-            key: DeckKey {
-                token: "00112233445566778899aabbccddeeff".into(),
-                pin: "246810".into(),
-            },
-            key_dir,
-            watch: false,
-            allow_mirror: true,
-            monitor: 0,
-            ask: |a| a.answer(PairAnswer::Allow),
-        }
-    }
-
-    fn status(port: u16, req: &str) -> u16 {
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(req.as_bytes()).unwrap();
-        let mut b = [0u8; 12];
-        c.read_exact(&mut b).unwrap();
-        std::str::from_utf8(&b[9..12]).unwrap().parse().unwrap()
-    }
-
     #[test]
     fn saved_port_first_then_one_the_os_picks() {
         // A free port is kept: the phone's saved address stays the same.
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let want = free.local_addr().unwrap().port();
+        let port = free.local_addr().unwrap().port();
         drop(free);
-        let s = Server::start(DeckConfig {
-            port: want,
-            ..cfg(None)
-        })
-        .unwrap();
-        assert_eq!(s.port(), want);
+        let s = Server::start(DeckConfig { port, ..cfg(None) }).unwrap();
+        assert_eq!(s.port(), port);
         // Taken (by that server now): the next start still comes up, on another port.
-        let other = Server::start(DeckConfig {
-            port: want,
-            ..cfg(None)
-        })
-        .unwrap();
-        assert_ne!(other.port(), want);
+        let other = Server::start(DeckConfig { port, ..cfg(None) }).unwrap();
+        assert_ne!(other.port(), port);
         assert_ne!(other.port(), 0);
-        let page = format!("GET /{}/ HTTP/1.1\r\n\r\n", other.token());
-        assert_eq!(status(other.port(), &page), 200, "the fallback serves");
+        assert_eq!(status(other.port(), &path("/")), 200, "the fallback serves");
     }
 
     #[test]
     fn stops_promptly_with_an_idle_client() {
-        let s = Server::start(cfg(None)).unwrap();
+        let s = start();
         let port = s.port();
         // A client that never sends a request: its thread sits in a 15 s read.
         let idle = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        // Another opened the WebSocket and then says nothing.
+        let quiet = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let quiet = tungstenite::client(format!("ws://127.0.0.1:{port}/ws"), quiet).unwrap();
         std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(lock(&s.conns).len(), 1, "accepted through the event wait");
+        assert_eq!(lock(&s.conns).len(), 2, "accepted through the event wait");
         let t = Instant::now();
         drop(s);
-        assert!(
-            t.elapsed() < Duration::from_secs(1),
-            "stop took {:?}",
-            t.elapsed()
-        );
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
         assert!(
             TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err(),
             "listener closed"
         );
-        drop(idle);
+        drop((idle, quiet));
     }
 
     #[test]
@@ -2444,106 +2267,355 @@ mod tests {
 
     #[test]
     fn only_strangers_give_way() {
-        let s = Server::start(cfg(None)).unwrap();
-        let p = s.port();
+        let s = start();
         // Paired phones in the middle of an upload hold every slot.
+        let dir = &s.shared.cfg.upload_dir;
         let busy: Vec<_> = (0..MAX_CONNS)
-            .map(|_| {
-                let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-                let head = format!(
-                    "POST /{TOKEN}/upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\nContent-Length: 500\r\n\r\n--b"
-                );
-                c.write_all(head.as_bytes()).unwrap();
-                c
-            })
+            .map(|_| open(&s, r#"{"open":"upload","name":"slot.bin","size":500}"#).unwrap())
             .collect();
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(status(p, "GET / HTTP/1.1\r\n\r\n"), 503);
+        // Refused at the door: 503, or a reset when the request was still on its way to it.
+        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, s.port())).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = c.write_all(path("/").as_bytes());
+        let mut answer = Vec::new();
+        let _ = c.read_to_end(&mut answer);
+        assert!(answer.is_empty() || answer.starts_with(b"HTTP/1.1 503"));
         for mut c in busy {
-            c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-            let e = c
-                .read(&mut [0u8; 1])
-                .expect_err("still open, no answer yet");
-            assert!(matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ));
+            let piece = Message::Binary(vec![1; 500].into());
+            c.send(piece).unwrap();
+            assert!(next(&mut c).unwrap().contains("200"), "none was cut off");
         }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn silent_strangers_do_not_keep_a_phone_out() {
-        let s = Server::start(cfg(None)).unwrap();
+        let s = start();
         let p = s.port();
-        let page = format!("GET /{TOKEN}/manifest.webmanifest HTTP/1.1\r\n\r\n");
-        // More connections than there are slots, none of which ever finishes a request.
+        // More connections than there are slots, none of which ever finishes: half a request,
+        // or a WebSocket that never says who it is.
         let idle: Vec<_> = (0..MAX_CONNS + 2)
-            .map(|_| {
+            .map(|i| {
                 let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-                let _ = c.write_all(b"GET / HT");
-                c
+                if i % 2 == 0 {
+                    let _ = c.write_all(b"GET / HT");
+                    (Some(c), None)
+                } else {
+                    (
+                        None,
+                        tungstenite::client(format!("ws://127.0.0.1:{p}/ws"), c).ok(),
+                    )
+                }
             })
             .collect();
         std::thread::sleep(Duration::from_millis(150));
         for _ in 0..3 {
-            assert_eq!(status(p, &page), 200);
+            assert_eq!(status(p, &path("/")), 200);
+            drop(remote(&s));
         }
-        assert!(lock(&s.conns).len() <= 2 * MAX_CONNS, "their threads end");
+        assert!(
+            eventually(|| lock(&s.conns).len() <= 2 * MAX_CONNS + 3),
+            "their threads end"
+        );
         drop(idle);
     }
 
+    /// Anybody may read the page; nothing else is there, and nothing is taken.
     #[test]
-    fn pairing_and_token_rotation() {
-        let dir = std::env::temp_dir().join(format!("pilox-deck-pair-{}", std::process::id()));
-        let mut s = Server::start(cfg(Some(dir.clone()))).unwrap();
+    fn plain_http_serves_the_page_and_nothing_else() {
+        let s = start();
         let p = s.port();
-        let post = |body: &str| {
-            format!(
-                "POST /pair HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        };
-        assert_eq!(status(p, "GET / HTTP/1.1\r\n\r\n"), 200);
-        assert_eq!(status(p, "GET /manifest.webmanifest HTTP/1.1\r\n\r\n"), 404);
-        assert_eq!(status(p, &post("246810")), 200);
-        let old = "GET /00112233445566778899aabbccddeeff/manifest.webmanifest HTTP/1.1\r\n\r\n";
-        assert_eq!(status(p, old), 200);
-        for _ in 0..4 {
-            assert_eq!(status(p, &post("000000")), 401);
+        for a in &ASSETS {
+            let (head, body) = get(p, &path(a.path));
+            assert!(head.starts_with("HTTP/1.1 200"), "{} {head}", a.path);
+            assert!(head.contains(&format!("Content-Type: {}", a.mime)));
+            assert!(head.contains("Cache-Control: no-cache"));
+            assert_eq!(body, a.body, "{}", a.path);
+            let html = a.mime.starts_with("text/html");
+            assert_eq!(head.contains("Content-Security-Policy"), html);
+            if html {
+                assert!(head.contains(&format!("connect-src 'self' ws://127.0.0.1:{p}")));
+                assert!(head.contains("X-Frame-Options: DENY"));
+            }
+            // The phone's copy is current: 304 and no body. A stale one gets the file again.
+            let ask = |tag: &str| {
+                let line = format!("HTTP/1.1\r\nIf-None-Match: {tag}\r\n");
+                get(p, &path(a.path).replace("HTTP/1.1\r\n", &line))
+            };
+            let (head, body) = ask(&a.etag());
+            assert!(
+                head.starts_with("HTTP/1.1 304") && body.is_empty(),
+                "{head}"
+            );
+            assert!(ask("\"0\"").0.starts_with("HTTP/1.1 200"));
         }
-        assert_eq!(status(p, &post("000000")), 429);
-        assert_eq!(
-            status(p, &post("246810")),
-            429,
-            "locked, and the PIN changed"
-        );
-        let saved = deck_key::load_or_create(&dir).unwrap();
-        assert_ne!(saved.pin, "246810");
-        assert_eq!(saved.token, "00112233445566778899aabbccddeeff");
-        // T0 hands the new PIN back (DeckEvent::Key): the lockout holds.
-        s.set_key(saved.clone());
-        assert_eq!(
-            status(p, &post(&saved.pin)),
-            429,
-            "still locked after the hand-back"
-        );
-        s.set_key(DeckKey {
-            token: "ffeeddccbbaa99887766554433221100".into(),
-            pin: "135790".into(),
-        });
-        assert_eq!(status(p, old), 404, "the old token is gone at once");
-        assert_eq!(
+        let tags: std::collections::HashSet<_> = ASSETS.iter().map(|a| a.hash).collect();
+        assert_eq!(tags.len(), ASSETS.len());
+        for gone in [
+            "/00112233445566778899aabbccddeeff/",
+            "/art",
+            "/upload",
+            "/file/1",
+            "/ws/remote",
+            "/api/media/next",
+            "/index.html",
+        ] {
+            assert_eq!(status(p, &path(gone)), 404, "{gone}");
+        }
+        assert_eq!(status(p, &path("/sw.js?x=1")), 400, "no query strings");
+        let post = "POST /pair HTTP/1.1\r\nContent-Length: 6\r\n\r\n246810";
+        assert_eq!(status(p, post), 405);
+        assert_eq!(status(p, &path("/ws")), 400, "not a WebSocket");
+    }
+
+    #[test]
+    fn another_name_for_this_pc_is_refused() {
+        let s = start();
+        let p = s.port();
+        let get = |path: &str, host: &str, more: &str| {
             status(
                 p,
-                "GET /ffeeddccbbaa99887766554433221100/manifest.webmanifest HTTP/1.1\r\n\r\n"
-            ),
-            200
+                &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{more}\r\n"),
+            )
+        };
+        let own = format!("127.0.0.1:{p}");
+        let evil = format!("evil.example:{p}");
+        assert_eq!((get("/", &own, ""), get("/", &evil, "")), (200, 400));
+        // Another site's page cannot open a connection either.
+        let ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let from = |o: &str| get("/ws", &own, &format!("Origin: http://{o}\r\n{ws}"));
+        assert_eq!(from(&evil), 400);
+        assert_eq!(from("127.0.0.1:1"), 400);
+    }
+
+    #[test]
+    fn only_a_paired_phones_own_key_opens_a_connection() {
+        let s = start();
+        drop(remote(&s));
+        let p = s.port();
+        let all = [
+            REMOTE,
+            r#"{"open":"pad"}"#,
+            r#"{"open":"mirror"}"#,
+            r#"{"open":"audio"}"#,
+            r#"{"open":"upload","name":"a","size":1}"#,
+            r#"{"open":"file","id":1}"#,
+        ];
+        for what in all {
+            // Another phone's id, this one's id with another key: told apart by nothing.
+            let e = connect(p, PHONE + 1, &KEY, what).map(|_| ()).unwrap_err();
+            assert_eq!(e, Refused::Closed(true), "{what}");
+            let e = connect(p, PHONE, &[8; 32], what).map(|_| ()).unwrap_err();
+            assert_eq!(e, Refused::Closed(true), "{what}");
+            // Somebody who only says that they want to pair gets nothing but that.
+            assert_eq!(pair_with(&s, what), Err(400), "{what}");
+        }
+        assert_eq!(refused(&s, PAIR), Refused::Code(400), "it is paired");
+        assert_eq!(refused(&s, r#"{"open":"shell"}"#), Refused::Closed(false));
+    }
+
+    /// Records everything between a phone and the PC, as somebody on the Wi-Fi would: nothing
+    /// that was said, sent or typed can be read, and playing it back does nothing.
+    #[test]
+    fn what_is_recorded_on_the_wifi_says_nothing() {
+        let dir = folder("sniffed");
+        let s = Server::start(DeckConfig {
+            upload_dir: dir.clone(),
+            ..cfg(None)
+        })
+        .unwrap();
+        let pc = s.port();
+        let tap = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = tap.local_addr().unwrap().port();
+        // One recording per connection and direction.
+        type Tape = Arc<Mutex<Vec<u8>>>;
+        let heard: Arc<Mutex<Vec<[Tape; 2]>>> = Arc::default();
+        let rec = heard.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut phone, _)) = tap.accept() {
+                let mut to = TcpStream::connect((Ipv4Addr::LOCALHOST, pc)).unwrap();
+                // The Host the PC expects is its own.
+                let mut head = [0u8; 2048];
+                let n = phone.read(&mut head).unwrap();
+                let text = String::from_utf8_lossy(&head[..n]).into_owned();
+                let text = text.replace(&format!(":{port}"), &format!(":{pc}"));
+                to.write_all(text.as_bytes()).unwrap();
+                let tapes: [Tape; 2] = Default::default();
+                lock(&rec).push(tapes.clone());
+                for (mut a, mut b, i) in [
+                    (phone.try_clone().unwrap(), to.try_clone().unwrap(), 0),
+                    (to, phone, 1),
+                ] {
+                    let tape = tapes[i].clone();
+                    std::thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n @ 1..) = a.read(&mut buf) {
+                            lock(&tape).extend_from_slice(&buf[..n]);
+                            if b.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = b.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        let (_, paired) = connect(port, seal::NOBODY, &[0; 32], PAIR).unwrap();
+        let id = paired["id"].as_str().unwrap().to_owned();
+        let key = paired["key"].as_str().unwrap().to_owned();
+        let secret = Phone {
+            key: key.clone(),
+            ..phone(1)
+        }
+        .secret()
+        .unwrap();
+        let n = u64::from_str_radix(&id, 16).unwrap();
+        let (mut ws, _) = connect(port, n, &secret, REMOTE).unwrap();
+        say(
+            &mut ws,
+            &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
         );
+        assert!(next(&mut ws).unwrap().contains("welcome"));
+        say(
+            &mut ws,
+            r#"{"t":"cmd","id":1,"op":"key/type","arg":"my password"}"#,
+        );
+        assert_eq!(next(&mut ws), Some(proto::ack(1, 200)));
+        let up = r#"{"open":"upload","name":"letter.txt","size":11}"#;
+        let (mut f, _) = connect(port, n, &secret, up).unwrap();
+        f.send(Message::Binary(b"dear friend".to_vec().into()))
+            .unwrap();
+        assert!(next(&mut f).unwrap().contains("letter.txt"));
         assert_eq!(
-            status(p, &post("135790")),
-            200,
-            "a new key resets the lockout"
+            std::fs::read(dir.join("letter.txt")).unwrap(),
+            b"dear friend"
         );
+
+        // A phone's frames are masked with a mask that is sent along: taken off, as anybody can.
+        let unmask = |b: &[u8]| {
+            let (mut out, mut at) = (Vec::new(), 0);
+            while at + 6 <= b.len() {
+                let (n, head) = match b[at + 1] & 127 {
+                    126 => (usize::from(b[at + 2]) << 8 | usize::from(b[at + 3]), 4),
+                    n => (usize::from(n), 2),
+                };
+                let (mask, data) = b[at + head..].split_at(4);
+                let data = data.iter().take(n).enumerate();
+                out.extend(data.map(|(i, x)| x ^ mask[i % 4]));
+                at += head + 4 + n;
+            }
+            out
+        };
+        let tapes: Vec<_> = lock(&heard)
+            .iter()
+            .map(|[a, b]| (lock(a).clone(), lock(b).clone()))
+            .collect();
+        assert_eq!(tapes.len(), 3);
+        let from_phone = tapes[2].0.clone();
+        let mut said: Vec<Vec<u8>> = Vec::new();
+        for (a, b) in tapes {
+            said.extend([unmask(&a), a, b]);
+        }
+        let has = |word: &[u8]| {
+            said.iter()
+                .any(|h| h.windows(word.len()).any(|w| w == word))
+        };
+        assert!(has(&n.to_be_bytes()), "the phone's id is said in the open");
+        for word in [
+            "246810",
+            &key,
+            "my password",
+            "key/type",
+            "letter.txt",
+            "dear friend",
+            "welcome",
+            "remote\"",
+            "\"code\"",
+            "ack",
+        ] {
+            assert!(!has(word.as_bytes()), "{word} can be read");
+        }
+        assert!(!has(&secret), "the phone's key");
+        // The upload's own bytes again, from the first to the last: the PC takes none of them.
+        let phones = || lock(&s.shared.auth).key.phones.len();
+        let before = phones();
+        let again = TcpStream::connect((Ipv4Addr::LOCALHOST, pc)).unwrap();
+        again
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let url = format!("ws://127.0.0.1:{pc}/ws");
+        let (mut again, _) = tungstenite::client(url, again).unwrap();
+        let again = again.get_mut();
+        let _ = again.write_all(&from_phone);
+        let mut out = Vec::new();
+        let _ = again.read_to_end(&mut out);
+        assert_eq!(phones(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_gives_each_phone_a_key_and_locks_after_five() {
+        let dir = folder("deck-pair");
+        // The first start of a fresh folder: no phones, the saved PIN is made here.
+        let mut c = cfg(Some(dir.clone()));
+        c.key = deck_key::load_or_create(&dir).unwrap();
+        let pin = c.key.pin.clone();
+        let mut s = Server::start(c).unwrap();
+        let with = |pin: &str| format!(r#"{{"open":"pair","pin":"{pin}"}}"#);
+        let enter = |v: &serde_json::Value| {
+            let id = u64::from_str_radix(v["id"].as_str().unwrap(), 16).unwrap();
+            let k = deck_key::load_or_create(&dir).unwrap();
+            connect(
+                s.port(),
+                id,
+                &k.phone(id).unwrap().secret().unwrap(),
+                REMOTE,
+            )
+            .map(|_| id)
+        };
+        let a = pair_with(&s, &with(&pin)).unwrap();
+        let b = pair_with(&s, &with(&pin)).unwrap();
+        assert!(a["key"] != b["key"] && a["id"] != b["id"]);
+        let (ida, idb) = (enter(&a).unwrap(), enter(&b).unwrap());
+        let saved = deck_key::load_or_create(&dir).unwrap();
+        assert_eq!(saved.phones.len(), 2);
+        // The same phone again takes its own place.
+        let again = format!(
+            r#"{{"open":"pair","pin":"{pin}","old":"{}"}}"#,
+            b["id"].as_str().unwrap()
+        );
+        let b2 = pair_with(&s, &again).unwrap();
+        let idb2 = enter(&b2).unwrap();
+        assert_ne!(idb, idb2);
+        let saved = deck_key::load_or_create(&dir).unwrap();
+        assert!(saved.phones.len() == 2 && saved.phone(idb).is_none());
+
+        let bad = if pin == "000000" { "111111" } else { "000000" };
+        for wrong in [bad, "12345", "", "x"] {
+            assert_eq!(pair_with(&s, &with(wrong)), Err(401));
+        }
+        assert_eq!(pair_with(&s, &with(bad)), Err(429));
+        assert_eq!(
+            pair_with(&s, &with(&pin)),
+            Err(429),
+            "locked, and another PIN"
+        );
+        let saved = deck_key::load_or_create(&dir).unwrap();
+        assert_ne!(saved.pin, pin);
+        assert_eq!(saved.phones.len(), 2, "the paired ones stay");
+        assert!(enter(&a).is_ok());
+        // T0 hands the new PIN back (DeckEvent::Key): the lockout holds.
+        s.set_key(saved.clone());
+        assert_eq!(pair_with(&s, &with(&saved.pin)), Err(429), "still locked");
+        // The owner's New code starts over; an older key that arrives late changes nothing.
+        let k = deck_key::update(Some(&dir), &saved, |k| k.pin = "135790".into());
+        s.set_key(k);
+        s.new_code();
+        s.set_key(saved);
+        assert!(pair_with(&s, &with("135790")).is_ok());
+        assert!(s.key().phone(ida).is_some());
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2551,16 +2623,15 @@ mod tests {
     /// The right PIN is not enough: pairing has to be open and the owner has to say yes.
     #[test]
     fn a_phone_needs_the_owners_yes() {
-        let pair = "POST /pair HTTP/1.1\r\nContent-Length: 6\r\n\r\n246810";
         // Closed: the PIN is not even looked at, so it cannot be guessed.
-        let s = Server::start(cfg(None)).unwrap();
+        let s = start();
         s.shared.pair_until.store(0, Ordering::SeqCst);
         for _ in 0..8 {
-            assert_eq!(status(s.port(), &pair.replace("246810", "000000")), 403);
+            assert_eq!(pair_with(&s, &PAIR.replace("246810", "000000")), Err(403));
         }
-        assert_eq!(status(s.port(), pair), 403);
+        assert_eq!(pair_with(&s, PAIR), Err(403));
         s.open_pairing();
-        assert_eq!(status(s.port(), pair), 200, "no wrong PIN was counted");
+        assert!(pair_with(&s, PAIR).is_ok(), "no wrong PIN was counted");
 
         let asked = |answer: fn(Arc<PairAsk>)| {
             Server::start(DeckConfig {
@@ -2571,13 +2642,19 @@ mod tests {
         };
         // No: whoever it was knows the PIN, so there is a new one.
         let s = asked(|a| a.answer(PairAnswer::Deny));
-        assert_eq!(status(s.port(), pair), 409);
-        assert_eq!(status(s.port(), pair), 401, "the old PIN is gone");
+        assert_eq!(pair_with(&s, PAIR), Err(409));
+        assert_eq!(pair_with(&s, PAIR), Err(401), "the old PIN is gone");
         // The card was closed: the same phone may ask again.
         let s = asked(|a| a.answer(PairAnswer::Later));
         for _ in 0..2 {
-            assert_eq!(status(s.port(), pair), 409);
+            assert_eq!(pair_with(&s, PAIR), Err(409));
         }
+        assert_eq!(lock(&s.shared.auth).key.phones.len(), 1, "no key was made");
+        // A full list.
+        let mut c = cfg(None);
+        c.key.phones = (1..=deck_key::MAX_PHONES as u64).map(phone).collect();
+        let s = Server::start(c).unwrap();
+        assert_eq!(pair_with(&s, PAIR), Err(423));
     }
 
     #[test]
@@ -2587,172 +2664,102 @@ mod tests {
             ..cfg(None)
         })
         .unwrap();
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, s.port())).unwrap();
-        c.write_all(b"POST /pair HTTP/1.1\r\nContent-Length: 6\r\n\r\n246810")
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(s.shared.pair_asking.load(Ordering::SeqCst), 1);
+        let p = s.port();
+        let first = std::thread::spawn(move || {
+            connect(p, seal::NOBODY, &[0; 32], PAIR)
+                .map(|_| ())
+                .unwrap_err()
+        });
+        assert!(eventually(
+            || s.shared.pair_asking.load(Ordering::SeqCst) == 1
+        ));
         // A second phone does not queue behind it.
-        assert_eq!(
-            status(
-                s.port(),
-                "POST /pair HTTP/1.1\r\nContent-Length: 6\r\n\r\n246810"
-            ),
-            409
-        );
+        assert_eq!(pair_with(&s, PAIR), Err(409));
         let t = Instant::now();
         drop(s);
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+        let _ = first.join().unwrap();
     }
 
     #[test]
-    fn another_name_for_this_pc_is_refused() {
-        let s = Server::start(cfg(None)).unwrap();
-        let p = s.port();
-        let get = |path: &str, host: &str| {
-            status(p, &format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"))
+    fn a_removed_phone_is_out_at_once_and_the_others_stay() {
+        const OTHER: u64 = 42;
+        let mut c = cfg(None);
+        c.key.phones.push(phone(OTHER));
+        c.upload_dir = folder("removed");
+        let dir = c.upload_dir.clone();
+        let mut s = Server::start(c).unwrap();
+        let mut ws = remote(&s);
+        let up = r#"{"open":"upload","name":"half.bin","size":9}"#;
+        let (mut half, mut pad) = (
+            open(&s, up).unwrap(),
+            open(&s, r#"{"open":"pad"}"#).unwrap(),
+        );
+        let (mut stays, _) = connect(s.port(), OTHER, &KEY, r#"{"open":"pad"}"#).unwrap();
+        assert!(eventually(|| s.has_tab(Tab::Home) || s.subs.len() == 1));
+        let mut k = s.key().clone();
+        k.remove(PHONE);
+        k.rev += 1;
+        s.set_key(k);
+        assert_eq!(next(&mut ws), Some(proto::bye(Bye::Unpaired)));
+        assert_eq!(next(&mut ws), None);
+        // What else it had open is cut off, a file it was sending leaves nothing.
+        assert_eq!((next(&mut pad), next(&mut half)), (None, None));
+        assert!(eventually(|| std::fs::read_dir(&dir).unwrap().count() == 0));
+        assert_eq!(refused(&s, REMOTE), Refused::Closed(true));
+        // The other phone notices nothing.
+        stays.send(Message::Ping(vec![1].into())).unwrap();
+        assert!(matches!(stays.read(), Ok(Message::Pong(_))));
+        assert!(connect(s.port(), OTHER, &KEY, REMOTE).is_ok());
+        assert!(eventually(
+            || s.shared.remote_open.load(Ordering::SeqCst) == 0
+        ));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_phones_last_visit_is_noted_once_a_day() {
+        let mut c = cfg(None);
+        c.key.phones[0].seen = 5;
+        let s = Server::start(c).unwrap();
+        let seen = || {
+            let a = lock(&s.shared.auth);
+            (a.key.phones[0].seen, a.key.rev)
         };
-        let own = format!("127.0.0.1:{p}");
-        let page = format!("/{TOKEN}/");
-        assert_eq!((get("/", &own), get(&page, &own)), (200, 200));
-        let evil = format!("evil.example:{p}");
-        assert_eq!((get("/", &evil), get(&page, &evil)), (400, 400));
-    }
-
-    const TOKEN: &str = "00112233445566778899aabbccddeeff";
-
-    fn post(port: u16, path: &str, body: &str) -> u16 {
-        status(
-            port,
-            &format!(
-                "POST /{TOKEN}{path} HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        )
-    }
-
-    /// The classic Deck's page, event stream, info and POST controls went with Remote Phase 5:
-    /// each answers like a missing page, behind the token or not.
-    #[test]
-    fn retired_routes_are_gone() {
-        let s = Server::start(cfg(None)).unwrap();
-        let p = s.port();
-        for path in ["/classic", "/events", "/info"] {
-            let req = format!("GET /{TOKEN}{path} HTTP/1.1\r\n\r\n");
-            assert_eq!(status(p, &req), 404, "{path}");
-        }
-        for (path, body) in [
-            ("/api/media/next", ""),
-            ("/api/volume", "50"),
-            ("/api/focus/start", "25"),
-            ("/api/power/lock", ""),
-            ("/api/launch", "0"),
-        ] {
-            assert_eq!(post(p, path, body), 404, "{path}");
-        }
-        // What stays: the shell and its files.
-        let req = format!("GET /{TOKEN}/manifest.webmanifest HTTP/1.1\r\n\r\n");
-        assert_eq!(status(p, &req), 200);
-    }
-
-    /// A valid mirror upgrade request from the page's origin.
-    fn mirror_request(port: u16, token: &str) -> String {
-        format!(
-            "GET /{token}/ws/mirror HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-        )
+        drop(remote(&s));
+        let first = seen();
+        assert!(first.0 > 5 && first.1 == 2);
+        drop(remote(&s));
+        assert_eq!(seen(), first);
     }
 
     #[test]
-    fn mirror_is_refused_when_disabled_or_taken() {
-        // Neither case reaches the capture: the checks come before the upgrade.
+    fn mirror_and_sound_are_refused_when_disabled_or_taken() {
+        // No case opens a capture or the loopback: the checks come first.
         let mut c = cfg(None);
         c.allow_mirror = false;
         let s = Server::start(c).unwrap();
-        let p = s.port();
-        assert_eq!(
-            status(p, &mirror_request(p, TOKEN)),
-            403,
-            "disabled in Settings"
-        );
-        assert_eq!(
-            status(p, &mirror_request(p, "ffeeddccbbaa99887766554433221100")),
-            404,
-            "a wrong token learns nothing"
-        );
+        let (mirror, sound) = (r#"{"open":"mirror"}"#, r#"{"open":"audio","mute":true}"#);
+        assert_eq!(refused(&s, mirror), Refused::Code(403), "off in Settings");
+        assert_eq!(refused(&s, sound), Refused::Code(403));
         s.set_mirror_allowed(true);
-        // Another phone watches: its slot is taken.
+        // Another phone watches or listens: its slot is taken, the other one is not.
         s.shared.mirror_open.store(MAX_MIRROR, Ordering::SeqCst);
-        assert_eq!(status(p, &mirror_request(p, TOKEN)), 409, "a second viewer");
+        assert_eq!(refused(&s, mirror), Refused::Code(409), "a second viewer");
         s.shared.mirror_open.store(0, Ordering::SeqCst);
-        s.set_mirror_allowed(false);
-        assert_eq!(
-            status(p, &mirror_request(p, TOKEN)),
-            403,
-            "turned off while on"
-        );
-        // The other routes are untouched.
-        assert_eq!(
-            status(
-                p,
-                &format!("GET /{TOKEN}/manifest.webmanifest HTTP/1.1\r\n\r\n")
-            ),
-            200
-        );
-    }
-
-    #[test]
-    fn audio_is_refused_when_disabled_or_taken() {
-        // Neither case opens the loopback: the checks come before the upgrade.
-        let audio_request =
-            |p: u16, token: &str| mirror_request(p, token).replace("/ws/mirror", "/ws/audio");
-        let mut c = cfg(None);
-        c.allow_mirror = false;
-        let s = Server::start(c).unwrap();
-        let p = s.port();
-        assert_eq!(
-            status(p, &audio_request(p, TOKEN)),
-            403,
-            "disabled in Settings"
-        );
-        assert_eq!(
-            status(p, &audio_request(p, "ffeeddccbbaa99887766554433221100")),
-            404,
-            "a wrong token learns nothing"
-        );
-        s.set_mirror_allowed(true);
-        // Another phone listens: its slot is taken (a mirror viewer does not take it).
         s.shared
             .audio_open
             .store(audio::MAX_AUDIO, Ordering::SeqCst);
-        assert_eq!(
-            status(p, &audio_request(p, TOKEN)),
-            409,
-            "a second listener"
-        );
-        // `?mute=1` reaches the same fences; any other query is refused before them.
-        let muted = |p: u16, q: &str| audio_request(p, TOKEN).replace("/ws/audio", q);
-        assert_eq!(
-            status(p, &muted(p, "/ws/audio?mute=1")),
-            409,
-            "muted listener"
-        );
-        assert_eq!(
-            status(p, &muted(p, "/ws/audio?mute=0")),
-            400,
-            "unknown query"
-        );
+        assert_eq!(refused(&s, sound), Refused::Code(409), "a second listener");
         s.shared.audio_open.store(0, Ordering::SeqCst);
         s.set_mirror_allowed(false);
-        assert_eq!(
-            status(p, &audio_request(p, TOKEN)),
-            403,
-            "turned off while on"
-        );
+        assert_eq!(refused(&s, mirror), Refused::Code(403), "turned off again");
     }
 
     #[test]
     fn island_stop_is_counted() {
-        let s = Server::start(cfg(None)).unwrap();
+        let s = start();
         assert_eq!(s.shared.mirror_stops.load(Ordering::SeqCst), 0);
         s.stop_mirror();
         s.stop_mirror();
@@ -2760,287 +2767,131 @@ mod tests {
     }
 
     #[test]
-    fn art_caches_under_its_generation() {
-        let s = Server::start(cfg(None)).unwrap();
-        let p = s.port();
-        // Art: 404 (not cached) without a cover; the cover under its generation, cached.
-        let art = |q: &str| {
-            let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            c.write_all(format!("GET /{TOKEN}/art?{q} HTTP/1.1\r\n\r\n").as_bytes())
-                .unwrap();
-            let mut v = Vec::new();
-            let _ = c.read_to_end(&mut v);
-            String::from_utf8_lossy(&v).into_owned()
+    fn pictures_come_on_the_remote_socket() {
+        let s = start();
+        let mut ws = remote(&s);
+        let mut ask = |id: u32, op: &str, arg: &str| {
+            say(
+                &mut ws,
+                &format!(r#"{{"t":"pic","id":{id},"op":"{op}","arg":"{arg}"}}"#),
+            );
+            match ws.read() {
+                Ok(Message::Binary(b)) => {
+                    assert_eq!(b[..4], id.to_le_bytes());
+                    b[4..].to_vec()
+                }
+                other => panic!("{other:?}"),
+            }
         };
-        let none = art("v=1");
-        assert!(none.starts_with("HTTP/1.1 404") && none.contains("Cache-Control: no-store"));
+        assert!(ask(1, "art", "1").is_empty(), "no cover yet");
         let bmp = remote::art_bmp(&[9u8; 4 * 4 * 4], 4).unwrap();
-        s.set_art(Some((3, Arc::from(bmp))));
-        let got = art("v=3");
-        assert!(got.starts_with("HTTP/1.1 200"), "{got:.40}");
-        assert!(got.contains("Cache-Control: private, max-age=31536000, immutable\r\n"));
-        assert!(got.contains("Content-Type: image/bmp\r\n"));
-        assert!(art("v=2").starts_with("HTTP/1.1 404"), "an old generation");
-        assert!(art("x=3").starts_with("HTTP/1.1 400"));
-    }
-
-    #[test]
-    fn dispositions_quote_safely() {
-        assert_eq!(
-            content_disposition("report.pdf"),
-            "attachment; filename=\"report.pdf\"; filename*=UTF-8''report.pdf"
-        );
-        let d = content_disposition("a\"b\\c é.txt");
-        assert!(
-            d.starts_with("attachment; filename=\"a_b_c _.txt\";"),
-            "{d}"
-        );
-        assert!(
-            d.ends_with("filename*=UTF-8''a%22b%5Cc%20%C3%A9.txt"),
-            "{d}"
-        );
-        assert!(!content_disposition("x\r\nSet-Cookie: y").contains('\r'));
-    }
-
-    #[test]
-    fn file_ids_are_plain_positive_numbers() {
-        assert_eq!(file_id("1"), Some(1));
-        assert_eq!(file_id("4294967295"), Some(u32::MAX));
-        for bad in [
-            "",
-            "0",
-            "00",
-            "-1",
-            "+1",
-            "1a",
-            " 1",
-            "4294967296",
-            "12345678901",
-            "１",
-        ] {
-            assert_eq!(file_id(bad), None, "{bad:?}");
-        }
-    }
-
-    /// A multipart body of `(filename, content)` parts, closed only when `close`.
-    fn multipart(parts: &[(&str, &str)], close: bool) -> String {
-        let mut b = String::new();
-        for (name, data) in parts {
-            b.push_str(&format!(
-                "--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: text/plain\r\n\r\n{data}\r\n"
-            ));
-        }
-        if close {
-            b.push_str("--B--\r\n");
-        }
-        b
-    }
-
-    fn upload_request(port: u16, body: &str, length: usize) -> TcpStream {
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(
-            format!(
-                "POST /00112233445566778899aabbccddeeff/upload HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=B\r\nContent-Length: {length}\r\n\r\n{body}"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        c
+        s.set_art(Some((3, Arc::from(bmp.clone()))));
+        assert_eq!(ask(2, "art", "3"), bmp);
+        assert!(ask(3, "art", "2").is_empty(), "an old generation");
+        assert!(ask(4, "icon", "0011aabb").is_empty(), "no such app");
     }
 
     #[test]
     fn uploads_name_their_files_mark_them_and_fail_whole() {
-        let dir = std::env::temp_dir().join(format!("pilox-upload-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = folder("upload-test");
         let mut c = cfg(None);
         c.upload_dir = dir.clone();
         let s = Server::start(c).unwrap();
-        let p = s.port();
-        let body = multipart(&[("a.txt", "hello"), ("a.txt", "world")], true);
-        let mut conn = upload_request(p, &body, body.len());
-        let mut answer = String::new();
-        let _ = conn.read_to_string(&mut answer);
-        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        let json = answer.split("\r\n\r\n").nth(1).unwrap();
-        let v: serde_json::Value = serde_json::from_str(json).unwrap();
-        assert_eq!(v["saved"], 2);
-        assert_eq!(v["files"][0]["name"], "a.txt");
-        assert_eq!(v["files"][1]["name"], "a (2).txt");
-        assert_eq!(v["files"][1]["bytes"], 5);
-        assert_eq!(
-            std::fs::read_to_string(dir.join("a (2).txt")).unwrap(),
-            "world"
-        );
+        let what = |name: &str, size: usize| {
+            serde_json::json!({ "open": "upload", "name": name, "size": size }).to_string()
+        };
+        let put = |name: &str, data: &[u8]| {
+            let mut ws = open(&s, &what(name, data.len())).unwrap();
+            for piece in data.chunks(files::PIECE) {
+                ws.send(Message::Binary(piece.to_vec().into())).unwrap();
+            }
+            let v: serde_json::Value = serde_json::from_str(&next(&mut ws).unwrap()).unwrap();
+            assert_eq!(v["code"], 200);
+            v["name"].as_str().unwrap().to_owned()
+        };
+        let big: Vec<u8> = (0..150_000u32).map(|i| (i * 7) as u8).collect();
+        assert_eq!(put("a.txt", b"hello"), "a.txt");
+        assert_eq!(put("a.txt", &big), "a (2).txt");
+        assert_eq!(put("empty.txt", b""), "empty.txt");
+        assert_eq!(std::fs::read(dir.join("a (2).txt")).unwrap(), big);
         // Each received file carries the Internet zone, like a browser download.
         let zone = std::fs::read_to_string(dir.join("a.txt:Zone.Identifier")).unwrap();
         assert!(zone.contains("ZoneId=3"), "{zone}");
-        // A request that breaks off leaves none of its files, the finished part included.
-        let partial = multipart(&[("b.txt", "done"), ("c.txt", "half")], false);
-        let conn = upload_request(p, &partial, partial.len() + 100);
-        conn.shutdown(Shutdown::Write).unwrap();
         let count = || std::fs::read_dir(&dir).unwrap().count();
-        let mut rest = String::new();
-        let _ = (&conn).read_to_string(&mut rest);
-        assert!(rest.starts_with("HTTP/1.1 400"), "{rest}");
-        assert_eq!(count(), 2, "only the first request's files stay");
-        // A name with a path is refused and writes nothing.
-        for bad in ["../x.txt", "C:\\x.txt", "\\\\host\\share\\x.txt", "CON.txt"] {
-            let b = multipart(&[(bad, "x")], true);
-            let mut conn = upload_request(p, &b, b.len());
-            let mut r = String::new();
-            let _ = conn.read_to_string(&mut r);
-            assert!(r.starts_with("HTTP/1.1 400"), "{bad}: {r}");
+        assert_eq!(count(), 3);
+        // One that breaks off, or sends more than it said, leaves nothing.
+        let mut ws = open(&s, &what("b.txt", 10)).unwrap();
+        ws.send(Message::Binary(vec![1; 5].into())).unwrap();
+        drop(ws);
+        assert!(eventually(|| count() == 3));
+        let mut ws = open(&s, &what("c.txt", 10)).unwrap();
+        ws.send(Message::Binary(vec![1; 11].into())).unwrap();
+        assert_eq!(next(&mut ws).as_deref(), Some(r#"{"code":400}"#));
+        // Refused before a byte of it: too large, or a name that is a path.
+        assert_eq!(refused(&s, &what("d.txt", 200_001)), Refused::Code(413));
+        for bad in [
+            "../x.txt",
+            "C:\\x.txt",
+            "\\\\host\\share\\x.txt",
+            "CON.txt",
+            "",
+        ] {
+            assert_eq!(refused(&s, &what(bad, 1)), Refused::Code(400), "{bad}");
         }
-        assert_eq!(count(), 2);
+        assert_eq!(count(), 3);
         drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-#[cfg(test)]
-mod remote_tests {
-    use super::*;
-    use tungstenite::Message;
-
-    const TOKEN: &str = "00112233445566778899aabbccddeeff";
-
-    fn start() -> Server {
-        Server::start(DeckConfig {
-            addr: Ipv4Addr::LOCALHOST,
-            port: 0,
-            auto_lan: false,
-            adapter: String::new(),
-            upload_dir: std::env::temp_dir().join("pilox-remote-test-uploads"),
-            upload_cap: 1024,
-            shared: Vec::new(),
-            key: DeckKey {
-                token: TOKEN.into(),
-                pin: "246810".into(),
-            },
-            key_dir: None,
-            watch: false,
-            allow_mirror: false,
-            monitor: 0,
-            ask: |a| a.answer(PairAnswer::Allow),
-        })
-        .unwrap()
-    }
-
-    /// The whole response head, read byte by byte so nothing after it is consumed.
-    fn head_of(c: &mut TcpStream) -> String {
-        let mut head = Vec::new();
-        let mut b = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            c.read_exact(&mut b).unwrap();
-            head.push(b[0]);
-        }
-        String::from_utf8(head).unwrap()
-    }
-
-    fn get(port: u16, path: &str, extra: &str) -> (String, Vec<u8>) {
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(format!("GET {path} HTTP/1.1\r\n{extra}\r\n").as_bytes())
-            .unwrap();
-        let head = head_of(&mut c);
-        let mut body = Vec::new();
-        let _ = c.read_to_end(&mut body);
-        (head, body)
-    }
-
-    fn client(port: u16, token: &str) -> tungstenite::WebSocket<TcpStream> {
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(
-            format!(
-                "GET /{token}/ws/remote HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        let head = head_of(&mut c);
-        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
-        tungstenite::WebSocket::from_raw_socket(c, tungstenite::protocol::Role::Client, None)
-    }
-
-    fn say(ws: &mut tungstenite::WebSocket<TcpStream>, m: &str) {
-        ws.send(Message::Text(m.into())).unwrap();
-    }
-
-    /// The next text message, or None once the PC closed.
-    fn next(ws: &mut tungstenite::WebSocket<TcpStream>) -> Option<String> {
-        loop {
-            match ws.read() {
-                Ok(Message::Text(t)) => return Some(t.to_string()),
-                Ok(Message::Close(_)) | Err(_) => return None,
-                Ok(_) => {}
-            }
-        }
-    }
-
-    fn eventually(mut f: impl FnMut() -> bool) -> bool {
-        (0..200).any(|_| {
-            let ok = f();
-            if !ok {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            ok
-        })
-    }
 
     #[test]
-    fn serves_the_shell_behind_the_token() {
+    fn offered_files_reach_the_phone_whole() {
+        let dir = folder("offer-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i * 13) as u8).collect();
+        let offer = |id: u32, name: &str, data: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, data).unwrap();
+            SharedFile {
+                id,
+                name: name.into(),
+                path,
+                bytes: data.len() as u64,
+            }
+        };
         let s = start();
-        let p = s.port();
-        let (head, body) = get(p, &format!("/{TOKEN}/"), "");
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-        assert!(head.contains("Content-Type: text/html"));
-        assert!(head.contains("manifest-src 'self'"));
-        assert!(head.contains(&format!("connect-src 'self' ws://127.0.0.1:{p}")));
-        assert_eq!(body, ASSETS[0].body);
-        for a in &ASSETS {
-            let (head, body) = get(p, &format!("/{TOKEN}{}", a.path), "");
-            assert!(head.starts_with("HTTP/1.1 200"), "{} {head}", a.path);
-            assert!(head.contains(&format!("Content-Type: {}", a.mime)));
-            assert!(head.contains("Cache-Control: no-cache"));
-            assert_eq!(body, a.body, "{}", a.path);
-            // The phone's copy is current: 304 and no body.
-            let tag = format!("If-None-Match: {}\r\n", a.etag());
-            let (head, body) = get(p, &format!("/{TOKEN}{}", a.path), &tag);
-            assert!(head.starts_with("HTTP/1.1 304"), "{} {head}", a.path);
-            assert!(body.is_empty());
-            // A stale copy gets the file again.
-            let (head, _) = get(
-                p,
-                &format!("/{TOKEN}{}", a.path),
-                "If-None-Match: \"0\"\r\n",
-            );
-            assert!(head.starts_with("HTTP/1.1 200"));
-            // Without the token nothing of it exists.
-            let (head, _) = get(p, a.path, "");
-            let want = if a.path == "/" {
-                "HTTP/1.1 200"
-            } else {
-                "HTTP/1.1 404"
-            };
-            assert!(head.starts_with(want), "{} {head}", a.path);
+        s.set_shared(vec![
+            offer(1, "r\u{e9}sum\u{e9}.pdf", &big),
+            offer(2, "none.txt", b""),
+        ]);
+        for (id, name, data) in [(1, "r\u{e9}sum\u{e9}.pdf", &big[..]), (2, "none.txt", b"")] {
+            let what = format!(r#"{{"open":"file","id":{id}}}"#);
+            let (mut ws, first) = connect(s.port(), PHONE, &KEY, &what).unwrap();
+            assert_eq!(first["name"], name);
+            assert_eq!(first["bytes"], data.len());
+            let mut got = Vec::new();
+            while let Ok(Message::Binary(b)) = ws.read() {
+                got.extend_from_slice(&b);
+            }
+            assert!(got == data, "{name}: {} bytes", got.len());
         }
-        let wrong = "/ffeeddccbbaa99887766554433221100/manifest.webmanifest";
-        assert!(get(p, wrong, "").0.starts_with("HTTP/1.1 404"));
-        let (head, _) = get(p, &format!("/{TOKEN}/sw.js?x=1"), "");
-        assert!(head.starts_with("HTTP/1.1 400"), "no query strings");
-        // Distinct files have distinct validators.
-        let tags: std::collections::HashSet<_> = ASSETS.iter().map(|a| a.hash).collect();
-        assert_eq!(tags.len(), ASSETS.len());
+        std::fs::remove_file(dir.join("none.txt")).unwrap();
+        for id in [2, 3, 0] {
+            let what = format!(r#"{{"open":"file","id":{id}}}"#);
+            assert_eq!(
+                refused(&s, &what),
+                Refused::Code(404),
+                "gone or never offered"
+            );
+        }
+        s.set_shared(Vec::new());
+        assert_eq!(refused(&s, r#"{"open":"file","id":1}"#), Refused::Code(404));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn tab_scoped_state_commands_and_goodbyes() {
         let mut s = start();
-        let p = s.port();
-        let mut ws = client(p, TOKEN);
+        let mut ws = open(&s, REMOTE).unwrap();
         say(
             &mut ws,
             &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
@@ -3103,87 +2954,32 @@ mod remote_tests {
             );
             assert_eq!(next(&mut ws), Some(proto::ack(id, code)), "{op} {arg}");
         }
-        let post = format!("POST /{TOKEN}/api/island/hide HTTP/1.1\r\nContent-Length: 1\r\n\r\n1");
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(post.as_bytes()).unwrap();
-        let mut head = [0u8; 12];
-        c.read_exact(&mut head).unwrap();
-        assert_eq!(&head, b"HTTP/1.1 404", "no POST route for any command");
         // Garbage is ignored, not answered; the socket stays up.
         say(&mut ws, "not json");
         say(&mut ws, r#"{"t":"ping"}"#);
         assert_eq!(next(&mut ws).as_deref(), Some(proto::PONG));
-        // Regenerate: the phone is told it is no longer paired, then closed.
-        s.set_key(DeckKey {
-            token: "ffeeddccbbaa99887766554433221100".into(),
-            pin: "135790".into(),
-        });
-        assert_eq!(next(&mut ws), Some(proto::bye(Bye::Unpaired)));
-        assert_eq!(next(&mut ws), None);
+        drop(ws);
         assert!(
             eventually(|| !s.has_tab(Tab::Home)),
             "an ended socket costs nothing"
         );
-        assert!(eventually(
-            || s.shared.remote_open.load(Ordering::SeqCst) == 0
-        ));
-        // The old token is gone for new sockets too.
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(format!("GET /{TOKEN}/ws/remote HTTP/1.1\r\n\r\n").as_bytes())
-            .unwrap();
-        assert!(head_of(&mut c).starts_with("HTTP/1.1 404"));
-    }
-
-    #[test]
-    fn a_new_pin_alone_keeps_paired_phones() {
-        let mut s = start();
-        let p = s.port();
-        let mut ws = client(p, TOKEN);
-        say(
-            &mut ws,
-            &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
-        );
-        assert!(next(&mut ws).is_some());
-        s.set_key(DeckKey {
-            token: TOKEN.into(),
-            pin: "135790".into(),
-        });
-        say(&mut ws, r#"{"t":"ping"}"#);
-        assert_eq!(next(&mut ws).as_deref(), Some(proto::PONG));
     }
 
     #[test]
     fn version_hello_first_and_turning_off() {
         let s = start();
-        let p = s.port();
-        let mut old = client(p, TOKEN);
-        say(&mut old, r#"{"t":"hello","v":1}"#);
+        let mut old = open(&s, REMOTE).unwrap();
+        say(&mut old, r#"{"t":"hello","v":9}"#);
         assert_eq!(next(&mut old), Some(proto::bye(Bye::Version)));
-        let mut rude = client(p, TOKEN);
+        let mut rude = open(&s, REMOTE).unwrap();
         say(&mut rude, r#"{"t":"sub","tab":"home"}"#);
         assert_eq!(next(&mut rude), None, "hello comes first");
-        let mut ws = client(p, TOKEN);
-        say(
-            &mut ws,
-            &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
-        );
-        assert!(next(&mut ws).is_some());
-        let busy: Vec<_> = (1..MAX_REMOTE).map(|_| client(p, TOKEN)).collect();
-        let mut c = TcpStream::connect((Ipv4Addr::LOCALHOST, p)).unwrap();
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        c.write_all(
-            format!(
-                "GET /{TOKEN}/ws/remote HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-        assert!(
-            head_of(&mut c).starts_with("HTTP/1.1 503"),
-            "slots are capped"
-        );
+        assert!(eventually(
+            || s.shared.remote_open.load(Ordering::SeqCst) == 0
+        ));
+        let mut ws = remote(&s);
+        let busy: Vec<_> = (1..MAX_REMOTE).map(|_| remote(&s)).collect();
+        assert_eq!(refused(&s, REMOTE), Refused::Code(503), "slots are capped");
         let t = Instant::now();
         drop(s);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
@@ -3194,13 +2990,7 @@ mod remote_tests {
     #[test]
     fn transfer_commands_answer_on_the_socket() {
         let mut s = start();
-        let p = s.port();
-        let mut ws = client(p, TOKEN);
-        say(
-            &mut ws,
-            &format!(r#"{{"t":"hello","v":{}}}"#, proto::VERSION),
-        );
-        assert!(next(&mut ws).is_some());
+        let mut ws = remote(&s);
         say(&mut ws, r#"{"t":"sub","tab":"transfer"}"#);
         assert!(eventually(|| s.has_tab(Tab::Transfer)));
         let cmd = |id: u32, op: &str, arg: &str| {

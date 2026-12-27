@@ -1,10 +1,10 @@
 // The phone's page in a hidden Chrome at phone sizes (scripts\phone.ps1 starts it): pictures of every
 // tab at 390, 320, 844 and 820 px in both themes, and per tab the text sizes, contrast under 4.5:1, cut
-// text, things to press under 44 px and sideways overflow (report.json). With the test run's deck.key
-// also a try with synthetic touches: a wrong and the right PIN, a chip pressed at its edge, a swipe, a
+// text, things to press under 44 px and sideways overflow (report.json). It pairs first, with the PIN from
+// the test run's deck.key, as a scanned code would. With `touch` also a try with synthetic touches: a wrong and the right PIN, a chip pressed at its edge, a swipe, a
 // drag and a tap on the volume, one tap on the lock (never the second).
 import {spawn} from 'node:child_process'; import fs from 'node:fs';
-const [,, url, out, keyFile] = process.argv; fs.mkdirSync(out,{recursive:true});
+let [,, url, out, keyFile, mode] = process.argv; const pin = () => JSON.parse(fs.readFileSync(keyFile,'utf8')).pin; fs.mkdirSync(out,{recursive:true});
 const prof = out + '/chrome'; 
 const ch = spawn('C:/Program Files/Google/Chrome/Application/chrome.exe',['--headless=new','--disable-gpu','--no-first-run','--hide-scrollbars','--remote-debugging-port=0','--user-data-dir='+prof,'about:blank'],{stdio:'ignore'});
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
@@ -26,7 +26,9 @@ try {
      if(e.scrollWidth>e.clientWidth+1&&c.overflow!=='visible')cut.push(s.slice(0,40))}
    const tap=[...document.querySelectorAll('button,a,input,textarea,[role=slider],[role=button],label')].filter(vis).map(e=>{const r=e.getBoundingClientRect();return [Math.round(r.width),Math.round(r.height),(e.getAttribute('aria-label')||e.textContent.trim()||e.placeholder||e.id).slice(0,24)]}).filter(x=>x[0]<44||x[1]<44);
    return JSON.stringify({sizes:Object.fromEntries(Object.entries(small).map(([k,v])=>[k,v.length+': '+[...new Set(v)].slice(0,9).join(' | ')])),low:[...new Set(low)],cut:[...new Set(cut)],tap:tap.map(x=>x.join('x').replace(/x([^x]*)$/,' $1')),over:document.documentElement.scrollWidth-innerWidth})})()`;
-  const rep={}; await size(390,844); await cdp('Page.navigate',{url:url+'#home'}); await sleep(2500);
+  const more = mode==='link' ? await import('./phonelink.mjs') : null, heard = more && await more.listen(url); if (heard) url = heard.url;
+  const rep={}; await size(390,844); await cdp('Page.navigate',{url:url+'pair#'+pin()}); await sleep(3000);
+  if (more) { await more.link({url,out,cdp,ev,sleep,keyFile,heard}); ws.close(); ch.kill(); await sleep(300); process.exit(); }
   await ev(`localStorage.setItem('pilox.theme','dark');document.querySelector('[data-theme-pick=dark]').click()`);
   for (const tab of ['home','control','apps','transfer','system']) { await ev(`document.querySelector('.dock [data-tab=${tab}]').click()`); await sleep(tab==='apps'||tab==='system'?1700:700); await shot('dark_'+tab); rep[tab]=JSON.parse(await ev(audit)); }
   await ev(`document.querySelector('[data-theme-pick=light]').click()`); await sleep(300);
@@ -36,17 +38,17 @@ try {
   await size(844,390); await ev(`document.querySelector('.dock [data-tab=home]').click()`); await sleep(400); await shot('land_home',false); await ev(`document.querySelector('.dock [data-tab=control]').click()`); await sleep(400); await shot('land_control',false); await size(820,1180); for(const t of ['home','apps','system']){await ev(`document.querySelector('.dock [data-tab=${t}]').click()`);await sleep(500);await shot('tab_'+t,false)}
   await size(390,844); await sleep(200); rep.sheets=await ev(`[...document.querySelectorAll('.sheet')].map(s=>s.id).join(' ')+' | '+[...document.querySelectorAll('header button, [aria-haspopup]')].map(b=>b.id+':'+b.getAttribute('aria-label')).join(', ')`);
   const b0=url.match(/^http:\/\/[^/]+/)[0]; await cdp('Page.navigate',{url:b0+'/pair'}); await sleep(600); let p=await ev('document.title+" "+document.body.innerText.slice(0,60)'); if(!/PIN/.test(p)){ await cdp('Page.navigate',{url:b0+'/'}); await sleep(600);} await shot('pair',false); rep.pair=JSON.parse(await ev(audit)); await ev(`localStorage.setItem('pilox.theme','light')`); await cdp('Page.reload'); await sleep(500); await ev(`document.getElementById('b').click()`); await sleep(100); await shot('pair_light',false); rep.pair_light=JSON.parse(await ev(audit)).low;
-  if (keyFile) {
+  if (mode==='touch') {
   const b1=url.match(/^http:\/\/[^/]+/)[0]; const log={push:x=>console.log(x)};
   const touch=async(type,x,y)=>cdp('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x,y}]});
   const tap=async(x,y)=>{await touch('touchStart',x,y);await sleep(40);await touch('touchEnd');await sleep(350)};
   const key=JSON.parse(fs.readFileSync(keyFile,'utf8'));
-  await cdp('Page.navigate',{url:b1+'/'}); await sleep(600);
+  await cdp('Page.navigate',{url:b1+'/pair'}); await sleep(600);
   const wrong=key.pin==='111111'?'222222':'111111';
   await ev(`document.getElementById('p').value='${wrong}';document.getElementById('b').click()`); await sleep(500); log.push('wrong PIN: '+await ev(`document.getElementById('m').textContent`));
   await ev(`document.getElementById('p').value='${key.pin}';document.getElementById('b').click()`); await sleep(1800); log.push('right PIN opens: '+await ev(`document.title+' / '+(document.getElementById('status-text')||{}).textContent`));
-  await cdp('Page.navigate',{url:'about:blank'}); await cdp('Page.navigate',{url:b1+'/#'+key.pin}); await sleep(1800); log.push('scanned code opens: '+await ev(`document.title+' / '+(document.getElementById('status-text')||{}).textContent+' / the PIN left in the address: '+/#\\d/.test(location.href)`));
-  log.push('address: '+(await ev('location.pathname')).replace(/[0-9a-f]{32}/,'<token>')+' text: '+(await ev('document.body.innerText')).slice(0,80).replace(/\s+/g,' ')); await ev(`document.querySelector('.dock [data-tab=home]')?.click()`); for(let k=0;k<30&&!(await ev(`document.querySelectorAll('#isl-themes .tchip').length>2`));k++) await sleep(200);
+  await cdp('Page.navigate',{url:'about:blank'}); await cdp('Page.navigate',{url:b1+'/pair#'+key.pin}); await sleep(1800); log.push('scanned code opens: '+await ev(`document.title+' / '+(document.getElementById('status-text')||{}).textContent+' / the PIN left in the address: '+/#\\d/.test(location.href)`));
+  log.push('address: '+(await ev('location.pathname'))+' text: '+(await ev('document.body.innerText')).slice(0,80).replace(/\s+/g,' ')); await ev(`document.querySelector('.dock [data-tab=home]')?.click()`); for(let k=0;k<30&&!(await ev(`document.querySelectorAll('#isl-themes .tchip').length>2`));k++) await sleep(200);
   const box=async q=>JSON.parse(await ev(`JSON.stringify((r=>({x:r.x,y:r.y,w:r.width,h:r.height}))(${q}.getBoundingClientRect()))`));
   await ev(`document.getElementById('isl-themes').scrollIntoView({block:'center'})`); await sleep(200);
   let c=await box(`document.querySelectorAll('#isl-themes .tchip')[2]`); await tap(c.x+c.w/2,c.y+2); await sleep(500); log.push('chip tapped 2 px from its edge, now: '+await ev(`(document.querySelector('#isl-themes .tchip[aria-pressed=true]')||{}).textContent`));

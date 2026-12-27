@@ -430,8 +430,12 @@ pub enum Button {
     LyricOffset(bool),
     /// Settings › Calls: paste the calendar's address, or remove it.
     CalendarLink,
-    /// Settings › Remote: new token and PIN.
-    RemoteRegenerate,
+    /// Settings › Remote: a new PIN and code.
+    RemoteNewCode,
+    /// Settings › Remote: the list of paired phones, its back chevron, and Remove on row n.
+    PhonesOpen,
+    PhonesBack,
+    PhoneRemove(usize),
     /// Settings › Remote: the elevated firewall rule (UAC).
     RemoteFirewall,
     /// Settings › Remote: the adapter's Windows network settings.
@@ -1202,6 +1206,8 @@ pub struct PageData {
     pub remote: Option<RemoteData>,
     /// Remote's Launcher apps sub-view, while it is open (Step 9b).
     pub launcher: Option<LauncherData>,
+    /// Remote's paired phones, while that list is open: the name, and when it was last here.
+    pub phones: Option<Vec<(String, String)>>,
 }
 
 /// Settings › Remote › Launcher apps.
@@ -1286,6 +1292,14 @@ pub fn launcher_layout(chip_w: &[f32], n: usize, scroll: usize) -> LauncherLayou
     }
 }
 
+/// The phones' list: the back chevron and the shown rows' Remove buttons. Pure.
+pub fn phone_hits(l: &LauncherLayout) -> Vec<(Button, Rect)> {
+    let shown = l.rows.iter().enumerate().skip(l.first).take(l.visible);
+    std::iter::once((Button::PhonesBack, l.back))
+        .chain(shown.map(|(i, r)| (Button::PhoneRemove(i), remove_rect(*r))))
+        .collect()
+}
+
 /// What each clickable part of the sub-view does: the back chevron, the chips (quick-add,
 /// then Add App last; none while the list is full) and the shown rows' Remove buttons. Pure.
 pub fn launcher_hits(l: &LauncherLayout, quick: usize, full: bool) -> Vec<(Button, Rect)> {
@@ -1336,6 +1350,8 @@ pub struct RemoteData {
     pub firewall_tone: FwTone,
     /// "" while unknown.
     pub pin: String,
+    /// How many phones are paired.
+    pub phones: usize,
     pub qr: Option<crate::modules::deck::qr::Qr>,
     pub auto_off: bool,
     /// The Allow command is running.
@@ -1348,6 +1364,8 @@ const REMOTE_PAD: f32 = 16.0;
 /// The code's white square (the quiet zone is inside it).
 pub const REMOTE_QR: f32 = 212.0;
 const REMOTE_LINE_H: f32 = 28.0;
+/// The Phones button, level with the PIN.
+const PHONES_W: f32 = 116.0;
 const REMOTE_BUTTON_H: f32 = 36.0;
 const REMOTE_GAP: f32 = 12.0;
 /// The Launcher apps part of the last line; Send to phone takes the rest.
@@ -1380,6 +1398,8 @@ pub struct RemoteLayout {
     pub address_row: Rect,
     /// Launcher apps · N, Edit › (Step 9b), and Send to phone (Phase 4B.2) share the last
     /// line: the page has no room for another full row.
+    /// Opens the list of paired phones; beside the PIN.
+    pub phones_button: Rect,
     pub launcher_row: Rect,
     pub send_row: Rect,
 }
@@ -1418,6 +1438,12 @@ pub fn remote_layout() -> RemoteLayout {
         y: lines[0].y,
         w: 72.0,
         h: REMOTE_LINE_H - 2.0,
+    };
+    let phones_button = Rect {
+        x: col_x + col_w - PHONES_W,
+        y: card.y + REMOTE_PAD + 92.0,
+        w: PHONES_W,
+        h: BUTTON_H,
     };
     let by = card.y + card.h + REMOTE_GAP;
     let bw = (PANE_W - 2.0 * REMOTE_GAP) / 3.0;
@@ -1467,6 +1493,7 @@ pub fn remote_layout() -> RemoteLayout {
         auto_off_row,
         mirror_row,
         address_row,
+        phones_button,
         launcher_row,
         send_row,
     }
@@ -2171,15 +2198,18 @@ impl SettingsView {
             shaper,
             s,
         };
-        let sub = if tab == Category::Remote {
-            d.launcher.as_ref()
-        } else {
-            None
-        };
-        if sub.is_some() {
-            // The sub-view: the back chevron beside the headline.
+        let remote = tab == Category::Remote;
+        let sub = d.launcher.as_ref().filter(|_| remote);
+        let phones = d.phones.as_ref().filter(|_| remote);
+        if sub.is_some() || phones.is_some() {
+            // A sub-view: the back chevron beside the headline.
+            let name = if sub.is_some() {
+                "Pinned apps"
+            } else {
+                "Phones"
+            };
             page._texts
-                .push(w.at(&b.text, HEADLINE, "Pinned apps", PANE_X + 40.0, HEADLINE_Y)?);
+                .push(w.at(&b.text, HEADLINE, name, PANE_X + 40.0, HEADLINE_Y)?);
         } else {
             page._texts
                 .push(w.at(&b.text, HEADLINE, tab.name(), PANE_X, HEADLINE_Y)?);
@@ -2188,6 +2218,10 @@ impl SettingsView {
             Category::Remote if sub.is_some() => {
                 let ld = sub.cloned().unwrap_or_default();
                 self.build_launcher(&w, &shapes, &mut page, &mut layout, &ld, d.detail_scroll)?
+            }
+            Category::Remote if phones.is_some() => {
+                let p = phones.cloned().unwrap_or_default();
+                self.build_phones(&w, &shapes, &mut page, &mut layout, &p, d.detail_scroll)?
             }
             Category::Appearance => {
                 self.build_appearance(&w, &shapes, &mut page, &mut layout, d)?
@@ -2521,6 +2555,19 @@ impl SettingsView {
         };
         page._texts
             .push(w.at(&b.text, PIN_STYLE, &pin, x, l.card.y + REMOTE_PAD + 88.0)?);
+        let br = l.phones_button;
+        let (_, pill) = rrect(c, shapes, br, br.h * 0.5, s)?;
+        pill.SetFillBrush(&b.selected)?;
+        pill.SetStrokeBrush(&b.edge)?;
+        pill.SetStrokeThickness(s)?;
+        page._texts.push(w.centered(
+            &b.text,
+            styles::BODY,
+            &format!("Phones \u{00B7} {} \u{203A}", d.phones),
+            br.x + br.w * 0.5,
+            br.y + br.h * 0.5,
+        )?);
+        layout.buttons.push((Button::PhonesOpen, br));
 
         // Adapter, network profile, firewall: a dot, then the wording.
         let switcher = d.adapters > 1;
@@ -2580,7 +2627,7 @@ impl SettingsView {
             "Allow in firewall"
         };
         let actions = [
-            (Button::RemoteRegenerate, "\u{E72C}", "New code", false),
+            (Button::RemoteNewCode, "\u{E72C}", "New code", false),
             (Button::RemoteFirewall, "\u{EA18}", allow, urge),
             (Button::RemoteNetwork, "\u{E713}", "Network settings", false),
         ];
@@ -2623,6 +2670,128 @@ impl SettingsView {
         Ok(())
     }
 
+    /// A sub-view's back button and its line of what it is.
+    fn build_sub_head(
+        &self,
+        w: &Writer,
+        shapes: &ShapeVisual,
+        page: &mut Page,
+        back: Rect,
+        intro: &str,
+    ) -> Result<()> {
+        let b = &self.b;
+        // A round chevron button; the glyph sits a hair left of the box centre, where a left
+        // chevron's visual mass is.
+        let (_, pill) = rrect(w.c, shapes, back, back.w * 0.5, self.s)?;
+        pill.SetFillBrush(&b.selected)?;
+        pill.SetStrokeBrush(&b.edge)?;
+        pill.SetStrokeThickness(self.s)?;
+        page._texts.push(w.centered(
+            &b.text,
+            styles::SMALL_ICON,
+            "\u{E76B}",
+            back.x + back.w * 0.5 - 0.5,
+            back.y + back.h * 0.5,
+        )?);
+        page._texts
+            .push(w.at(&b.text2, styles::SECONDARY, intro, PANE_X, CONTENT_Y)?);
+        Ok(())
+    }
+
+    /// A sub-view's scrolled list: a name, what there is to say about it, and Remove, per
+    /// entry; `none` while there is none.
+    fn build_removable(
+        &self,
+        w: &Writer,
+        shapes: &ShapeVisual,
+        page: &mut Page,
+        layout: &mut HitLayout,
+        l: &LauncherLayout,
+        (rows, none): (&[(String, String)], &str),
+    ) -> Result<()> {
+        let c = w.c;
+        let s = self.s;
+        let b = &self.b;
+        let (_, group) = rrect(c, shapes, l.group, 12.0, s)?;
+        group.SetFillBrush(&b.tile)?;
+        group.SetStrokeBrush(&b.edge)?;
+        group.SetStrokeThickness(s)?;
+        if rows.is_empty() {
+            page._texts.push(w.centered(
+                &b.text2,
+                styles::SECONDARY,
+                none,
+                l.group.x + l.group.w * 0.5,
+                l.group.y + l.group.h * 0.5,
+            )?);
+        }
+        for i in l.first..l.first + l.visible {
+            let r = l.rows[i];
+            let cy = r.y + r.h * 0.5;
+            if i > l.first {
+                let hair = Rect {
+                    x: r.x + 16.0,
+                    y: r.y,
+                    w: r.w - 32.0,
+                    h: 1.0,
+                };
+                let (_, line) = rrect(c, shapes, hair, 0.0, s)?;
+                line.SetFillBrush(&b.divider)?;
+            }
+            let br = remove_rect(r);
+            let mut name = TextItem::new(c, w.parent, &b.text, styles::BODY)?;
+            name.set_max_width(br.x - r.x - 32.0);
+            name.set(w.shaper, &rows[i].0, s)?;
+            name.left_px((r.x + 16.0) * s, cy * s, s)?;
+            let end = r.x + 16.0 + name.width();
+            page._texts.push(name);
+            if !rows[i].1.is_empty() {
+                let note = w.mid(&b.text2, styles::SECONDARY, &rows[i].1, end + 12.0, cy)?;
+                page._texts.push(note);
+            }
+            let (_, pill) = rrect(c, shapes, br, BUTTON_H * 0.5, s)?;
+            pill.SetFillBrush(&b.selected)?;
+            pill.SetStrokeBrush(&b.edge)?;
+            pill.SetStrokeThickness(s)?;
+            page._texts.push(w.centered(
+                &b.text,
+                styles::SECONDARY,
+                "Remove",
+                br.x + br.w * 0.5,
+                br.y + br.h * 0.5,
+            )?);
+        }
+        if let Some(t) = thumb(l.group, rows.len(), l.first, l.visible) {
+            let (_, bar) = rrect(c, shapes, t, 1.5, s)?;
+            bar.SetFillBrush(&b.text2)?;
+        }
+        layout.detail = Some(l.group);
+        layout.detail_max = l.max_scroll;
+        Ok(())
+    }
+
+    /// Settings › Remote › Phones: every paired phone and its Remove button.
+    fn build_phones(
+        &self,
+        w: &Writer,
+        shapes: &ShapeVisual,
+        page: &mut Page,
+        layout: &mut HitLayout,
+        phones: &[(String, String)],
+        scroll: usize,
+    ) -> Result<()> {
+        let l = launcher_layout(&[], phones.len(), scroll);
+        let intro = if phones.len() >= crate::store::deck_key::MAX_PHONES {
+            "The list is full: remove a phone to pair another"
+        } else {
+            "Each phone has its own key. A phone you remove has to pair again."
+        };
+        self.build_sub_head(w, shapes, page, l.back, intro)?;
+        layout.buttons.extend(phone_hits(&l));
+        let list = (phones, "No phones yet: scan the code to pair one");
+        self.build_removable(w, shapes, page, layout, &l, list)
+    }
+
     /// Settings › Remote › Launcher apps: the back chevron, a line of what it is, the
     /// quick-add chips and Add App, then the list (scrolled like the Widgets rows) with a
     /// Remove button per entry.
@@ -2652,28 +2821,13 @@ impl SettingsView {
         let l = launcher_layout(&widths, d.names.len(), scroll);
         let full = d.names.len() >= crate::store::settings::MAX_LAUNCHER;
 
-        // Back: a round chevron button; the glyph sits a hair left of the box centre, where
-        // a left chevron's visual mass is.
-        let (_, pill) = rrect(c, shapes, l.back, l.back.w * 0.5, s)?;
-        pill.SetFillBrush(&b.selected)?;
-        pill.SetStrokeBrush(&b.edge)?;
-        pill.SetStrokeThickness(s)?;
-        page._texts.push(w.centered(
-            &b.text,
-            styles::SMALL_ICON,
-            "\u{E76B}",
-            l.back.x + l.back.w * 0.5 - 0.5,
-            l.back.y + l.back.h * 0.5,
-        )?);
-
         let intro = format!(
             "Apps your phone can open \u{00B7} {} of {}{}",
             d.names.len(),
             crate::store::settings::MAX_LAUNCHER,
             if full { " (full)" } else { "" }
         );
-        page._texts
-            .push(w.at(&b.text2, styles::SECONDARY, &intro, PANE_X, CONTENT_Y)?);
+        self.build_sub_head(w, shapes, page, l.back, &intro)?;
 
         let last = l.chips.len().saturating_sub(1);
         for (i, r) in l.chips.iter().enumerate() {
@@ -2705,57 +2859,9 @@ impl SettingsView {
             .buttons
             .extend(launcher_hits(&l, d.quick.len(), full));
 
-        let (_, group) = rrect(c, shapes, l.group, 12.0, s)?;
-        group.SetFillBrush(&b.tile)?;
-        group.SetStrokeBrush(&b.edge)?;
-        group.SetStrokeThickness(s)?;
-        if d.names.is_empty() {
-            page._texts.push(w.centered(
-                &b.text2,
-                styles::SECONDARY,
-                "No apps yet: add one above",
-                l.group.x + l.group.w * 0.5,
-                l.group.y + l.group.h * 0.5,
-            )?);
-        }
-        for i in l.first..l.first + l.visible {
-            let r = l.rows[i];
-            let cy = r.y + r.h * 0.5;
-            if i > l.first {
-                let hair = Rect {
-                    x: r.x + 16.0,
-                    y: r.y,
-                    w: r.w - 32.0,
-                    h: 1.0,
-                };
-                let (_, line) = rrect(c, shapes, hair, 0.0, s)?;
-                line.SetFillBrush(&b.divider)?;
-            }
-            let br = remove_rect(r);
-            let mut name = TextItem::new(c, w.parent, &b.text, styles::BODY)?;
-            name.set_max_width(br.x - r.x - 32.0);
-            name.set(w.shaper, &d.names[i], s)?;
-            name.left_px((r.x + 16.0) * s, cy * s, s)?;
-            page._texts.push(name);
-            let (_, pill) = rrect(c, shapes, br, BUTTON_H * 0.5, s)?;
-            pill.SetFillBrush(&b.selected)?;
-            pill.SetStrokeBrush(&b.edge)?;
-            pill.SetStrokeThickness(s)?;
-            page._texts.push(w.centered(
-                &b.text,
-                styles::SECONDARY,
-                "Remove",
-                br.x + br.w * 0.5,
-                br.y + br.h * 0.5,
-            )?);
-        }
-        if let Some(t) = thumb(l.group, d.names.len(), l.first, l.visible) {
-            let (_, bar) = rrect(c, shapes, t, 1.5, s)?;
-            bar.SetFillBrush(&b.text2)?;
-        }
-        layout.detail = Some(l.group);
-        layout.detail_max = l.max_scroll;
-        Ok(())
+        let rows: Vec<_> = d.names.iter().map(|n| (n.clone(), String::new())).collect();
+        let list = (&rows[..], "No apps yet: add one above");
+        self.build_removable(w, shapes, page, layout, &l, list)
     }
 
     /// A text field's content: `text` (the saved value, or what is typed with its caret while
@@ -3913,6 +4019,10 @@ mod tests {
             l.lines[0].y >= l.card.y + REMOTE_PAD + 88.0 + 34.0,
             "PIN clears the lines"
         );
+        // The Phones button stands beside the PIN (about 100 DIP), above the lines.
+        assert!(l.phones_button.x >= l.col_x + 130.0);
+        assert!(l.phones_button.y + l.phones_button.h <= l.lines[0].y - 4.0);
+        assert!(l.phones_button.x + l.phones_button.w <= l.card.x + l.card.w - REMOTE_PAD + 1e-3);
         assert!(l.lines[2].y + l.lines[2].h <= l.card.y + l.card.h - REMOTE_PAD + 1e-3);
         assert!(l.buttons[0].y >= l.card.y + l.card.h);
         assert!(l.buttons[2].x + l.buttons[2].w <= PANE_X + PANE_W + 1e-3);
@@ -3931,10 +4041,8 @@ mod tests {
         assert!((l.send_row.x + l.send_row.w - (PANE_X + PANE_W)).abs() < 1e-3);
         assert!(l.launcher_row.w >= 240.0 && l.send_row.w >= 300.0);
         // The code's modules stay whole pixels at every scale, at least 4 px at 100 %.
-        let q = crate::modules::deck::qr::encode(
-            b"http://192.168.100.200:65535/00112233445566778899aabbccddeeff/",
-        )
-        .unwrap();
+        let q =
+            crate::modules::deck::qr::encode(b"http://192.168.100.200:65535/pair#012345").unwrap();
         for scale in [1.0f32, 1.25, 1.5, 2.0] {
             let side = (REMOTE_QR * scale).round();
             let m = (side / (q.size as f32 + 8.0)).floor();
@@ -3951,6 +4059,22 @@ mod tests {
             intent_at(l.buttons[1].center(), &hl),
             Some(SettingsIntent::Press(Button::RemoteFirewall))
         );
+    }
+
+    #[test]
+    fn the_phones_list_fits_scrolls_and_maps() {
+        let n = crate::store::deck_key::MAX_PHONES;
+        let l = launcher_layout(&[], n, 99);
+        assert!(l.group.y + l.group.h <= NOTE_Y - 8.0 && l.visible >= 8);
+        let mut hl = HitLayout::empty(Vec::new());
+        hl.buttons = phone_hits(&l);
+        assert_eq!(hl.buttons.len(), 1 + l.visible);
+        let at = |r: Rect| intent_at(r.center(), &hl);
+        assert_eq!(at(l.back), Some(SettingsIntent::Press(Button::PhonesBack)));
+        let last = remove_rect(l.rows[n - 1]);
+        let want = SettingsIntent::Press(Button::PhoneRemove(n - 1));
+        assert_eq!(at(last), Some(want));
+        assert_eq!(phone_hits(&launcher_layout(&[], 0, 0)).len(), 1);
     }
 
     #[test]

@@ -247,7 +247,7 @@ AI Allow / Deny, Record, widget pins, ±10 s seek and Focus +5 min were not carr
 2026-12-15).
 
 **Pilox Remote** (the phone app, Remote Phase 1, `assets/remote/`, after a design made
-with Google Stitch, "Stitch" below). One page served at `/<token>/` with a manifest, a service worker (registered only on a
+with Google Stitch, "Stitch" below). One page served at `/` with a manifest, a service worker (registered only on a
 secure origin) and 192 / 512 icons (the logo, full bleed, so also maskable;
 `scripts/app_icon.py`). Mobile first at 390 px,
 content at most 448 px wide and centred; two columns from 700 px. **Sizes, names and the pairing page
@@ -278,8 +278,8 @@ changed on 2026-12-26: "Round 7", "The phone's page", at the end of this file go
   lime-container pill with a filled icon. The tab is kept in the URL hash.
 * Status dot: green live; sand breathing while connecting or reconnecting; crimson when off,
   unpaired or unreachable. Blocking states cover the page with one centred card and a Try
-  again button: "This phone isn't paired" (the token answers 404, or the PC said bye
-  unpaired: scan the new QR code), "Pilox Remote is off" (the PC said bye off) and "Can't reach
+  again button: "This phone isn't paired" (it was removed on the PC; the button reads Pair again and opens
+  the PIN page), "Pilox Remote is off" (the PC said bye off) and "Can't reach
   your PC" (three failed tries; it keeps retrying at 1, 2, 4, 8, 16, 30 s).
 * Tabs (each ends with a live line: "Live · the PC sends this tab only while it is open",
   "Waiting for the PC…" or "Offline"):
@@ -321,7 +321,7 @@ changed on 2026-12-26: "Round 7", "The phone's page", at the end of this file go
     every 2 s while Control is open, 20 s elsewhere; "— ms" offline) and in Live Screen the
     frames drawn in the last second ("18 ms • 24 fps"; "— fps" before the first frame and while
     the PC's screen is still: the PC sends only changes). Sockets follow what is on screen:
-    `/ws` only in Trackpad, `/ws/mirror` only in Live Screen; another tab, the other mode, a
+    the trackpad's only in Trackpad, the picture's only in Live Screen; another tab, the other mode, a
     hidden or closed page or a PC that is off closes them (the PC stops capturing).
     - Trackpad: the dotted surface (height fills the screen between header and chips, 280..560)
       with corner grips, the 160 px dial ring with a 64 px hub and touch icon, "1-finger move •
@@ -352,7 +352,7 @@ changed on 2026-12-26: "Round 7", "The phone's page", at the end of this file go
       does nothing. Zoom & Pan: pinch and pan on the phone only; double-tap fits; a single tap
       clicks through the zoom after the double-tap window. Taps and drags always land on the
       pixel under the finger, through the zoom. Leaving Live Screen fits the picture again.
-      Phone speaker (Remote Phase 3.1): the PC's sound over `/ws/audio`, played ~50 ms ahead
+      Phone speaker (Remote Phase 3.1): the PC's sound on a connection of its own, played ~50 ms ahead
       (at most 200 ms) with buffer sources; off by default, it starts on the tap (the gesture
       that lets audio run) and ends with Live Screen, a reconnect, another tab or a hidden
       page. The PC's speakers stay on unless the PC-speakers button mutes them (`mute 1`); the
@@ -920,6 +920,8 @@ Esc, Back / close or a click outside closes it.
   there, else in up to six rows of 17 DIP under it (`ask_view::wrap_rows`). A longer one (six rows, 300 characters)
   gets no card: the island says that the agent needs an approval, and the agent's own prompt asks. A file outside
   the project shows from its root; a tool whose input has no short form shows "…".
+* **Phones** (Settings › Remote, "Phones · N ›" beside the PIN): a list like Pinned apps, one row per paired phone with
+  its name, "Used today" or "Last used 24/12", and Remove. New code changes the PIN and leaves the phones alone.
 * **Pairing card:** "iPhone", "iPad", "Android" or "A device", then "wants to pair", Deny and Allow, on the same card.
   It stays until it is answered or the phone gives up (45 s).
 * **Dates and units** follow Windows' region on the first start (12/24 h, °C/°F, day and month order).
@@ -976,7 +978,9 @@ Esc, Back / close or a click outside closes it.
   your PC", the PIN field, a lime Pair. Messages: "The PIN has six digits.", "That is not the PIN. Look again on
   your PC.", "Too many tries. Wait a minute, then use the new PIN.", "Can’t reach your PC. Check that both are on the
   same Wi-Fi.", "Now press Allow on your PC, at the top of its screen.", "This phone was not allowed. Look at the top of
-  your PC’s screen and try again.", "Pairing is closed. On your PC, open Settings › Remote again, then try once more."
+  your PC’s screen and try again.", "Pairing is closed. On your PC, open Settings › Remote again, then try once more.", "Your PC’s
+  list of phones is full. Remove one there, in Settings › Remote." An iPhone keeps a home screen app's data apart from
+  Safari's, so the app asks for the PIN once more; the home screen tip says so.
 * **Live screen:** the pill at the top right shows the frame rate only while pictures arrive (never under 360 px). A
   message with a button is 240 px high, taller than the picture of a small phone. The hint breaks between its phrases.
   On a phone on its side the picture is at the left; the keys, the field and the hint are beside it, clear of the

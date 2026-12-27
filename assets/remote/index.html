@@ -19,6 +19,8 @@
   try { p = localStorage.getItem("pilox.theme") || "auto"; } catch (_) {}
   var t = p === "auto" ? (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark") : p;
   document.documentElement.dataset.theme = t;
+  // This phone has no key for this PC yet: the PIN first.
+  try { if (!localStorage.getItem("pilox.phone")) location.replace("/pair"); } catch (_) { location.replace("/pair"); }
 })();
 </script>
 <style>
@@ -527,7 +529,8 @@ body[data-tab="control"] { overscroll-behavior: none; }
 .frow:last-child { padding-bottom: 0; }
 .frow .round { width: 36px; height: 36px; color: var(--var); }
 .frow .nm { flex: 1; min-width: 0; font-weight: 500; font-size: 15px; line-height: 20px; }
-a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
+button.frow { width: 100%; border-width: 1px 0 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+button.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
 .acts { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
 .act { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 12px 4px; border-radius: 16px; background: var(--cont); font-weight: 500; font-size: 13px; line-height: 18px; text-align: center; }
 
@@ -1053,6 +1056,7 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     <div class="kv"><span class="muted">PC</span><span class="trunc" id="kv-pc">—</span></div>
     <div class="kv"><span class="muted">Address</span><span class="trunc" id="kv-addr">—</span></div>
     <div class="kv"><span class="muted">Link</span><span id="kv-link">—</span></div>
+    <div class="kv"><span class="muted">Connection</span><span>Encrypted</span></div>
     <div class="kv"><span class="muted">App</span><span id="kv-app">—</span></div>
     <p class="t-small" id="install-hint" style="margin:4px 0 0"></p>
   </div>
@@ -1111,16 +1115,20 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
 </div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
+<script src="/seal.js"></script>
 <script>
 (function () {
   "use strict";
   // Everything the PC sends is shown with textContent: a track title is never markup.
   var $ = function (id) { return document.getElementById(id); };
   var TABS = ["home", "control", "apps", "transfer", "system"];
-  var VERSION = 9;
+  var VERSION = 10;
   var RETRY = [1000, 2000, 4000, 8000, 16000, 30000];
   var PING_MS = 20000, QUIET_MS = 45000;
-  var base = location.pathname.replace(/[^/]*$/, "");
+  // This phone's name and key, from pairing. Every connection is opened and sealed with them (seal.js).
+  var phone = null;
+  try { phone = JSON.parse(localStorage.getItem("pilox.phone")); } catch (_) {}
+  if (!phone || !/^[0-9a-f]{16}$/.test(phone.id) || !/^[0-9a-f]{64}$/.test(phone.key)) { location.replace("/pair"); return; }
 
   // ---- Theme ----
   var scheme = matchMedia("(prefers-color-scheme: light)");
@@ -1226,13 +1234,14 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     var g = $("gate");
     if (!kind) { g.hidden = true; return; }
     var spec = {
-      unpaired: ["#i-link-off", "This phone isn’t paired", "Pilox made a new pairing code. Scan the QR code in Pilox Settings › Remote to pair again."],
+      unpaired: ["#i-link-off", "This phone isn’t paired", "It was removed on your PC. To pair it again, scan the QR code in Pilox Settings › Remote or type its PIN."],
       off: ["#i-power", "Pilox Remote is off", "Turn it on in Pilox Settings › Remote, then try again."],
       unreachable: ["#i-wifi-off", "Can’t reach your PC", "Check that this phone is on the same Wi-Fi as the PC and that Pilox Remote is on."]
     }[kind];
     $("gate-icon").setAttribute("href", spec[0]);
     $("gate-title").textContent = spec[1];
     $("gate-body").textContent = spec[2];
+    $("gate-retry").lastChild.nodeValue = kind === "unpaired" ? "Pair again" : "Try again";
     g.hidden = false;
   }
 
@@ -1247,13 +1256,14 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     if (document.hidden || ws) return;
     if (link !== "unreachable" && link !== "off" && link !== "unpaired") setLink(attempts ? "reconnecting" : "connecting");
     var s;
-    try { s = new WebSocket("ws://" + location.host + base + "ws/remote"); } catch (_) { retry(); return; }
+    try { s = PiloxSeal.open({ open: "remote" }, phone); } catch (_) { retry(); return; }
     ws = s;
     stopped = null;
     var welcomed = false;
     s.onopen = function () { send({ t: "hello", v: VERSION }); };
     s.onmessage = function (e) {
       lastHeard = Date.now();
+      if (typeof e.data !== "string") { onPic(e.data); return; }
       var m;
       try { m = JSON.parse(e.data); } catch (_) { return; }
       if (!m || typeof m.t !== "string") return;
@@ -1267,33 +1277,53 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
       else if (m.t === "pong") onPong();
       else if (m.t === "bye") stopped = m.reason;
     };
-    s.onclose = function () {
+    s.onclose = function (e) {
       if (ws !== s) return;
       ws = null;
+      picsLost();
       clearInterval(pingTimer);
       Object.keys(acks).forEach(function (k) { acks[k](0); });
       acks = {};
       if (document.hidden) { setLink("paused"); return; }
       if (stopped === "version") { location.reload(); return; }
-      if (stopped === "unpaired") { setLink("unpaired"); gate("unpaired"); return; }
+      if (stopped === "unpaired" || e.refused === 401) { setLink("unpaired"); gate("unpaired"); return; }
       if (stopped === "off") { setLink("off"); gate("off"); retry(); return; }
       if (welcomed) { attempts = 0; }
       probe();
     };
   }
 
-  // A socket that closed without a word: a 404 for a token-guarded file means this phone's
-  // address is no longer paired; no answer at all means the PC is away.
+  // A socket that closed without a word: no answer at all means the PC is away.
   function probe() {
-    fetch(base + "manifest.webmanifest", { cache: "no-store" }).then(function (r) {
-      if (r.status === 404) { setLink("unpaired"); gate("unpaired"); return; }
-      retry();
-    }, function () {
+    fetch("/manifest.webmanifest", { cache: "no-store" }).then(retry, function () {
       // "Remote is off" stays the message while the PC that said so is away.
       if (attempts >= 2 && link !== "off") { setLink("unreachable"); gate("unreachable"); }
       retry();
     });
   }
+
+  // Covers and icons come on this page's own socket, one at a time: a burst would fill the PC's
+  // queue. Resolves with a blob's address, or null when the PC has no such picture (any more).
+  var picQueue = [], picNow = null, icons = {};
+  function pic(op, arg) {
+    return new Promise(function (resolve) {
+      picQueue.push({ op: op, arg: String(arg), done: resolve });
+      picNext();
+    });
+  }
+  function picNext() {
+    if (picNow || !picQueue.length) return;
+    picNow = picQueue.shift();
+    picNow.id = nextId++;
+    if (!send({ t: "pic", id: picNow.id, op: picNow.op, arg: picNow.arg })) picEnd(null);
+  }
+  function picEnd(url) { var p = picNow; picNow = null; p.done(url); picNext(); }
+  function onPic(b) {
+    if (!picNow || new DataView(b.buffer, b.byteOffset).getUint32(0, true) !== picNow.id) return;
+    var type = picNow.op === "art" ? "image/bmp" : "image/png";
+    picEnd(b.length > 4 ? URL.createObjectURL(new Blob([b.subarray(4)], { type: type })) : null);
+  }
+  function picsLost() { artGen = -1; if (picNow) picEnd(null); }
 
   function retry() {
     clearTimeout(retryTimer);
@@ -1371,22 +1401,15 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
 
   $("gate-retry").addEventListener("click", function () {
     attempts = 0;
-    if (link === "unpaired") { probeOnly(); return; }
+    if (link === "unpaired") { location.href = "/pair"; return; }
     connect();
   });
-  function probeOnly() {
-    fetch(base + "manifest.webmanifest", { cache: "no-store" }).then(function (r) {
-      if (r.status !== 404) { gate(null); setLink("connecting"); connect(); }
-      else toast("Still not paired: scan the new QR code");
-    }, function () { toast("Can’t reach your PC"); });
-  }
-
   // The PC streams only while this page is visible: hidden closes the socket.
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) {
       clearTimeout(retryTimer);
       clearInterval(pingTimer);
-      if (ws) { var s = ws; ws = null; s.close(1000); }
+      if (ws) { var s = ws; ws = null; s.close(); picsLost(); }
       setLink("paused");
     } else {
       attempts = 0;
@@ -1481,10 +1504,13 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     $("np-pp").setAttribute("aria-label", playing ? "Pause" : "Play");
     if (md.art && md.art !== artGen) {
       artGen = md.art;
-      var img = $("np-art");
-      img.onload = function () { img.hidden = false; $("np-note").style.display = "none"; };
-      img.onerror = function () { img.hidden = true; $("np-note").style.display = ""; };
-      img.src = base + "art?v=" + md.art;
+      var img = $("np-art"), gen = md.art;
+      pic("art", gen).then(function (url) {
+        if (gen !== artGen) { if (url) URL.revokeObjectURL(url); return; }
+        img.onload = function () { img.hidden = false; $("np-note").style.display = "none"; };
+        if (img.src) URL.revokeObjectURL(img.src);
+        if (url) img.src = url; else { img.removeAttribute("src"); img.hidden = true; $("np-note").style.display = ""; }
+      });
     } else if (!md.art) { artGen = -1; $("np-art").hidden = true; $("np-note").style.display = ""; }
   }
 
@@ -1848,8 +1874,8 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   $("lyr-body").addEventListener("wheel", function () { lyrTouch = Date.now(); }, { passive: true });
 
   // ---- Control (Remote Phase 3) ----
-  // Trackpad frames go on /ws (binary only), Live Screen on /ws/mirror and keys as
-  // `cmd` on this page's own socket. Each socket exists only while its mode is on screen: another
+  // Trackpad frames and Live Screen have a connection each, keys go as `cmd` on this page's
+  // own socket. Each socket exists only while its mode is on screen: another
   // tab, the other mode, a hidden page or a PC that is off closes it at once, and the PC stops
   // capturing when the mirror socket closes.
   var CONTROL_PING_MS = 2000;
@@ -1887,9 +1913,8 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     if (pws) return;
     clearTimeout(pTimer);
     var s;
-    try { s = new WebSocket("ws://" + location.host + base + "ws"); } catch (_) { return; }
+    try { s = PiloxSeal.open({ open: "pad" }, phone); } catch (_) { return; }
     pws = s;
-    s.binaryType = "arraybuffer";
     s.onopen = function () { pTry = 0; };
     s.onclose = function () {
       if (pws !== s) return;
@@ -1904,14 +1929,14 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   function padClose() {
     clearTimeout(pTimer);
     pTry = 0;
-    if (pws) { var s = pws; pws = null; try { s.close(1000); } catch (_) {} }
+    if (pws) { var s = pws; pws = null; try { s.close(); } catch (_) {} }
     padReset();
   }
   function frame(kind, dx, dy) {
     if (!pws || pws.readyState !== 1) return false;
     var b = new ArrayBuffer(5), v = new DataView(b);
     v.setUint8(0, kind); v.setInt16(1, dx, true); v.setInt16(3, dy, true);
-    pws.send(b);
+    pws.send(new Uint8Array(b));
     return true;
   }
 
@@ -2158,11 +2183,11 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     }
   });
 
-  // ---- Live Screen: JPEG frames on /ws/mirror, each acknowledged (1 byte) once decoded,
+  // ---- Live Screen: JPEG frames on their own connection, each acknowledged (1 byte) once decoded,
   // drawn on the next display frame at the phone's pixel density and its bitmap released. ----
   var scrEl = $("screen"), scr = $("scr"), sctx = scr.getContext("2d", { alpha: false });
   var fb = document.createElement("canvas"), fbx = fb.getContext("2d", { alpha: false });
-  var mws = null, mWant = false, mHold = false, mTry = 0, mTimer = 0;
+  var mws = null, mHold = false, mTry = 0, mTimer = 0;
   var img = false, iw = 0, ih = 0, nextBmp = null, rafM = 0, frames = 0, fpsTimer = 0;
   var view = { k: 1, x: 0, y: 0 }, touchMode = true;
   var QS = [540, 720, 1080], quality = 720;
@@ -2172,7 +2197,7 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     reconnecting: ["#i-monitor", "", "Reconnecting…", "The connection to the PC dropped.", ""],
     off: ["#i-lock", "alert", "Screen mirroring is off", "Turn on Allow screen mirroring in Pilox Settings › Remote, then try again.", "Try again"],
     busy: ["#i-monitor", "alert", "Another phone is watching", "Only one phone can view the PC’s screen at a time.", "Try again"],
-    stale: ["#i-link-off", "alert", "This page is out of date", "Scan the QR code in Pilox Settings › Remote again.", ""],
+    stale: ["#i-link-off", "alert", "This phone isn’t paired", "Scan the QR code in Pilox Settings › Remote again.", ""],
     lost: ["#i-wifi-off", "alert", "Live screen stopped", "The PC ended it, or the connection was lost.", "Start again"],
     undecodable: ["#i-monitor", "alert", "Can’t show the screen", "This browser couldn’t decode a frame.", "Try again"]
   };
@@ -2192,35 +2217,29 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     mHold = !!s[4] || k === "stale";
   }
   function mirOpen() {
-    if (mws || mWant || mHold) return;
-    mWant = true;
+    if (mws || mHold) return;
     clearTimeout(mTimer);
     mState(mTry ? "reconnecting" : "connecting");
-    // A plain GET tells why the PC would refuse (a WebSocket hides the status).
-    fetch(base + "ws/mirror", { cache: "no-store" }).then(function (r) { return r.status; }, function () { return -1; }).then(function (code) {
-      if (!mWant) return;
-      if (code === 403 || code === 409 || code === 404) {
-        mWant = false;
-        mState(code === 403 ? "off" : code === 409 ? "busy" : "stale");
-        return;
-      }
-      if (code === -1) { mFail(); return; }
-      var s;
-      try { s = new WebSocket("ws://" + location.host + base + "ws/mirror"); } catch (_) { mFail(); return; }
-      mws = s;
-      s.binaryType = "blob";
-      s.onopen = function () {
-        if (quality !== 720) s.send("q " + quality);
-        frames = 0;
-        clearInterval(fpsTimer);
-        fpsTimer = setInterval(function () { fps = frames; frames = 0; renderRtt(); }, 1000);
-      };
-      s.onmessage = function (e) { if (typeof e.data !== "string") onFrame(s, e.data); };
-      s.onclose = function () { if (mws === s) { mws = null; mFail(); } };
-    });
+    var s;
+    try { s = PiloxSeal.open({ open: "mirror" }, phone); } catch (_) { mFail(); return; }
+    mws = s;
+    s.onopen = function () {
+      if (quality !== 720) s.send("q " + quality);
+      frames = 0;
+      clearInterval(fpsTimer);
+      fpsTimer = setInterval(function () { fps = frames; frames = 0; renderRtt(); }, 1000);
+    };
+    s.onmessage = function (e) {
+      if (typeof e.data !== "string") onFrame(s, new Blob([e.data], { type: "image/jpeg" }));
+    };
+    s.onclose = function (e) {
+      if (mws !== s) return;
+      mws = null;
+      var why = { 401: "stale", 403: "off", 409: "busy" }[e.refused];
+      if (why) mState(why); else mFail();
+    };
   }
   function mFail() {
-    mWant = false;
     mDrop();
     if (!(controlOn() && ctlScreen)) return;
     if (mTry < 3) { mTry++; mState("reconnecting"); mTimer = setTimeout(mirOpen, 800 * mTry); return; }
@@ -2244,8 +2263,8 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   }
   function mirClose() {
     clearTimeout(mTimer);
-    mWant = false; mHold = false; mTry = 0;
-    if (mws) { var s = mws; mws = null; try { s.close(1000); } catch (_) {} }
+    mHold = false; mTry = 0;
+    if (mws) { var s = mws; mws = null; try { s.close(); } catch (_) {} }
     mDrop();
     exitFull();
     mState("connecting");
@@ -2354,7 +2373,7 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     if (touchMode && Math.abs(dy) > 0.01) { wheelQ += dy * 3; laterQ(); }
   }
 
-  // ---- Phone speaker: the PC's sound on /ws/audio, 16-bit stereo in 20 ms packets, scheduled
+  // ---- Phone speaker: the PC's sound on a connection of its own, 16-bit stereo in 20 ms packets, scheduled
   // back to back about 50 ms ahead (never more than 200 ms). Off by default; the tap that turns it
   // on is the gesture that lets the AudioContext run (plain http, so buffer sources, no
   // AudioWorklet). It ends with Live Screen, another tab or a hidden page; the PC's speakers are
@@ -2372,14 +2391,14 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     $("scr-mute-i").setAttribute("href", aMute ? "#i-mute" : "#i-volume");
   }
   function aOff() {
-    if (aws) { var s = aws; aws = null; try { s.close(1000); } catch (_) {} }
+    if (aws) { var s = aws; aws = null; try { s.close(); } catch (_) {} }
     if (actx) { var c = actx; actx = null; c.close().catch(function () {}); }
     aNext = 0; aMute = false;
     aUi();
   }
   function aPlay(data) {
     if (!actx || !(data.byteLength >= 4 && data.byteLength % 4 === 0)) return;
-    var s16 = new Int16Array(data), n = s16.length / 2, buf = actx.createBuffer(2, n, aRate);
+    var s16 = new Int16Array(data.buffer, data.byteOffset, data.byteLength / 2), n = s16.length / 2, buf = actx.createBuffer(2, n, aRate);
     var L = buf.getChannelData(0), R = buf.getChannelData(1);
     for (var i = 0, j = 0; i < n; i++, j += 2) { L[i] = s16[j] / 32768; R[i] = s16[j + 1] / 32768; }
     var src = actx.createBufferSource();
@@ -2398,34 +2417,28 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     actx = new AC();
     actx.resume().catch(function () {});
     aUi();
-    var url = base + "ws/audio";
-    // A plain GET tells why the PC would refuse (a WebSocket hides the status).
-    fetch(url, { cache: "no-store" }).then(function (r) { return r.status; }, function () { return -1; }).then(function (code) {
-      if (!actx || !mws) { aOff(); return; }
-      if (code === 403 || code === 409 || code === 404 || code === -1) {
-        aOff();
-        toast(code === 409 ? "Another phone is listening" : code === 403 ? "Screen mirroring is off on your PC" : "Your PC isn’t reachable");
+    var s;
+    try { s = PiloxSeal.open({ open: "audio" }, phone); } catch (_) { aOff(); return; }
+    aws = s;
+    s.onmessage = function (e) {
+      if (typeof e.data === "string") {
+        // The header (at the start and after the PC's output device changed) and the reply to
+        // a mute both carry the PC's actual mute; only the header carries the rate.
+        try {
+          var h = JSON.parse(e.data);
+          if (h.sampleRate > 0) { aRate = h.sampleRate; aNext = 0; }
+          if (typeof h.pcMuted === "boolean") { aMute = h.pcMuted; aUi(); }
+        } catch (_) {}
         return;
       }
-      var s;
-      try { s = new WebSocket("ws://" + location.host + url); } catch (_) { aOff(); return; }
-      aws = s;
-      s.binaryType = "arraybuffer";
-      s.onmessage = function (e) {
-        if (typeof e.data === "string") {
-          // The header (at the start and after the PC's output device changed) and the reply to
-          // a mute both carry the PC's actual mute; only the header carries the rate.
-          try {
-            var h = JSON.parse(e.data);
-            if (h.sampleRate > 0) { aRate = h.sampleRate; aNext = 0; }
-            if (typeof h.pcMuted === "boolean") { aMute = h.pcMuted; aUi(); }
-          } catch (_) {}
-          return;
-        }
-        aPlay(e.data);
-      };
-      s.onclose = function () { if (aws === s) { aws = null; aOff(); } };
-    });
+      aPlay(e.data);
+    };
+    s.onclose = function (e) {
+      if (aws !== s) return;
+      aws = null;
+      aOff();
+      if (e.refused) toast(e.refused === 409 ? "Another phone is listening" : e.refused === 403 ? "Screen mirroring is off on your PC" : "Your PC isn’t reachable");
+    };
   }
   $("scr-spk").addEventListener("click", function () { if (actx) aOff(); else aOn(); scrWake(); });
   $("scr-mute").addEventListener("click", function () {
@@ -2656,13 +2669,19 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     m.setAttribute("aria-hidden", "true");
     return m;
   }
-  // The PC's icon for a key, else the app's letter (until it has one, or if it has none).
+  // The PC's icon for a key; the app's letter until it has come, or if there is none.
   function iconOr(k, has, name) {
-    if (!has || !/^[0-9a-f]{8}$/.test(k)) return mono(name);
-    var img = document.createElement("img");
-    img.alt = ""; img.decoding = "async"; img.src = base + "icon/" + k;
-    img.onerror = function () { if (img.parentNode) img.parentNode.replaceChild(mono(name), img); };
-    return img;
+    var m = mono(name);
+    if (!has || !/^[0-9a-f]{8}$/.test(k)) return m;
+    var show = function (url) {
+      var img = document.createElement("img");
+      img.alt = ""; img.decoding = "async"; img.src = url;
+      return img;
+    };
+    if (typeof icons[k] === "string") return show(icons[k]);
+    if (!icons[k]) icons[k] = pic("icon", k).then(function (url) { if (url) icons[k] = url; else delete icons[k]; return url; });
+    icons[k].then(function (url) { if (url && m.parentNode) m.parentNode.replaceChild(show(url), m); });
+    return m;
   }
   function apFail(code) {
     toast(code === 404 ? "That changed on your PC" : code === 409 ? "Already pinned, or the list is full"
@@ -3104,8 +3123,8 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   }
 
   // ---- Transfer (Remote Phase 4B) ----
-  // Clipboard text and links go over `cmd`; files go one at a time to /upload (XHR, so the
-  // phone sees progress and can cancel; the PC deletes a broken-off file). Nothing here runs
+  // Clipboard text and links go over `cmd`; files go one at a time, each on a connection
+  // of its own (the phone sees progress and can cancel; the PC deletes a broken-off file). Nothing here runs
   // until the owner taps: no polling, no timers at rest.
   var CLIP_MAX = 65536, URL_MAX = 2048, FRAME_MAX = 160 * 1024;
   var enc = new TextEncoder();
@@ -3238,7 +3257,7 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   function transferOf() { return data.transfer || {}; }
   // Not gated on the socket: Android hides the page while its file picker is open, and the
   // page closes its socket while hidden, so the files come back before the link is live again.
-  // An upload is plain HTTP; a failure says why on its own row.
+  // An upload has its own connection; a failure says why on its own row.
   function pickFiles(list) {
     var cap = transferOf().cap || 0, big = 0;
     Array.prototype.forEach.call(list, function (f) {
@@ -3249,44 +3268,52 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   }
   function pumpUpload() {
     if (up || !upQueue.length) { renderXfer(); return; }
-    var f = upQueue.shift(), x = new XMLHttpRequest(), now = Date.now();
-    up = { f: f, x: x, name: safeName(f.name), done: 0, at: now, mark: [now, 0], rate: 0 };
+    var f = upQueue.shift(), now = Date.now(), name = safeName(f.name), at = 0, s;
+    try { s = PiloxSeal.open({ open: "upload", name: name, size: f.size }, phone); } catch (_) { return; }
+    up = { f: f, s: s, name: name, done: 0, at: now, mark: [now, 0], rate: 0 };
     clearTimeout(upNoteTimer);
     upNote = null;
-    x.open("POST", base + "upload");
-    x.upload.onprogress = function (e) {
-      if (!up || up.x !== x) return;
-      var t = Date.now(), dt = t - up.mark[0];
-      up.done = e.loaded;
-      if (dt >= 400) {
-        var r = (e.loaded - up.mark[1]) * 1000 / dt;
-        up.rate = up.rate ? up.rate * 0.6 + r * 0.4 : r;
-        up.mark = [t, e.loaded];
-      }
-      renderXfer();
-    };
-    x.onload = function () { endUpload(x, x.status); };
-    x.onerror = function () { endUpload(x, 0); };
-    x.onabort = function () { endUpload(x, -1); };
-    var fd = new FormData();
-    fd.append("file", f, up.name);
-    x.send(fd);
+    // Reads and sends the next piece while less than UP_AHEAD waits for the Wi-Fi.
+    function feed() {
+      if (!up || up.s !== s || s.readyState !== 1) return;
+      upShow(at - s.bufferedAmount);
+      if (s.bufferedAmount > UP_AHEAD || (at >= f.size && s.bufferedAmount)) { setTimeout(feed, 30); return; }
+      if (at >= f.size) return;
+      f.slice(at, at + PIECE).arrayBuffer().then(function (b) {
+        if (s.readyState !== 1) return;
+        s.send(new Uint8Array(b));
+        at += b.byteLength;
+        feed();
+      }, function () { s.close(); });
+    }
+    s.onopen = feed;
+    s.onmessage = function (e) { var r = JSON.parse(e.data); endUpload(s, r.code, r.name); };
+    s.onclose = function (e) { endUpload(s, e.refused); };
     renderXfer();
+  }
+  var PIECE = 65536, UP_AHEAD = 1048576;
+  function upShow(done) {
+    var t = Date.now(), dt = t - up.mark[0];
+    done = Math.max(up.done, done);
+    if (dt >= 400) {
+      var r = (done - up.mark[1]) * 1000 / dt;
+      up.rate = up.rate ? up.rate * 0.6 + r * 0.4 : r;
+      up.mark = [t, done];
+    }
+    if (done !== up.done) { up.done = done; renderXfer(); }
   }
   var UP_ERR = {
     400: "Your PC refused this file",
-    404: "This phone isn’t paired · scan the QR code again",
-    411: "Your PC refused this file",
+    401: "This phone isn’t paired · scan the QR code again",
     413: "Over your PC’s size limit",
     503: "Your PC couldn’t save it"
   };
-  function endUpload(x, status) {
-    if (!up || up.x !== x) return;
+  function endUpload(s, status, name) {
+    if (!up || up.s !== s) return;
     var u = up;
     up = null;
     if (status === 200) {
-      var saved = u.name;
-      try { saved = JSON.parse(x.responseText).files[0].name || saved; } catch (_) {}
+      var saved = name || u.name;
       upNote = { name: saved, ok: true, text: "Saved as " + saved };
     } else if (status === -1) {
       upNote = null;
@@ -3326,7 +3353,7 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   }
   $("xf-cancel").addEventListener("click", function () {
     upQueue = [];
-    if (up) up.x.abort();
+    if (up) { var s = up.s; endUpload(s, -1); s.close(); }
     toast("Upload cancelled");
   });
   $("drop-tap").addEventListener("click", function () { $("drop-input").click(); });
@@ -3344,13 +3371,13 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     if (e.dataTransfer && e.dataTransfer.files.length) pickFiles(e.dataTransfer.files);
   });
 
-  function fileRow(name, right, href) {
-    var row = document.createElement(href ? "a" : "div");
+  function fileRow(name, right, tap) {
+    var row = document.createElement(tap ? "button" : "div");
     row.className = "frow";
-    if (href) { row.href = href; row.setAttribute("download", name); }
+    if (tap) { row.type = "button"; row.addEventListener("click", tap); }
     var ic = document.createElement("span");
     ic.className = "round";
-    ic.innerHTML = '<svg class="i s"><use href="#i-' + (href ? "download" : "file") + '"/></svg>';
+    ic.innerHTML = '<svg class="i s"><use href="#i-' + (tap ? "download" : "file") + '"/></svg>';
     var nm = document.createElement("span");
     nm.className = "nm trunc";
     nm.textContent = name;
@@ -3361,10 +3388,11 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     return row;
   }
   // The PC sent files: this page saves them at once, whatever its tab (it gets the message only
-  // while open, as the socket closes when hidden). Each file is one download straight to the
-  // phone's Downloads, spaced out so Chrome takes every one (it may ask once to allow several).
-  // Files sent while the page was closed stay listed under From PC, where Save all takes them.
-  var toSave = [], saveTimer = 0;
+  // while open, as the socket closes when hidden), one after the other, spaced out so Chrome takes
+  // every one (it may ask once to allow several). A file arrives sealed, so the page opens it and
+  // then hands it to the phone's Downloads. Files sent while the page was closed stay listed under
+  // From PC, where Save all takes them.
+  var toSave = [], saving = null;
   function onOffer(m) {
     var files = Array.isArray(m.files) ? m.files : [];
     if (!files.length) return;
@@ -3373,20 +3401,47 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   }
   function saveAll(files) {
     toSave = files.slice(-64);
-    if (!saveTimer) saveNext();
+    if (!saving) saveNext();
   }
   function saveNext() {
-    saveTimer = 0;
-    var f = toSave.shift();
-    if (!f) return;
-    var a = document.createElement("a");
-    a.href = base + "file/" + (Number(f.id) >>> 0);
-    a.download = String(f.name);
-    a.hidden = true;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    if (toSave.length) saveTimer = setTimeout(saveNext, 400);
+    saving = toSave.shift() || null;
+    if (!saving) return;
+    var f = saving, s, blobs = [], some = [], held = 0, got = 0, size = -1;
+    var pack = function () { blobs.push(new Blob(some)); some = []; held = 0; };
+    f.id = Number(f.id) >>> 0;
+    f.pct = 0;
+    try { s = PiloxSeal.open({ open: "file", id: f.id }, phone); } catch (_) { saving = null; return; }
+    s.onopen = function (first) { size = first.bytes; };
+    s.onmessage = function (e) {
+      some.push(e.data);
+      got += e.data.length;
+      held += e.data.length;
+      // Small pieces go into a blob now and then, which a browser may keep on its disk.
+      if (held > 8388608) pack();
+      var pct = Math.floor(got * 100 / size);
+      if (pct !== f.pct) { f.pct = pct; saveShow(f.id, pct < 100 ? pct + "%" : fmtBytes(size)); }
+    };
+    s.onclose = function () {
+      pack();
+      if (got === size) {
+        var a = document.createElement("a"), url = URL.createObjectURL(new Blob(blobs));
+        a.href = url;
+        a.download = String(f.name);
+        a.hidden = true;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      } else {
+        toast("Couldn’t save " + String(f.name));
+        renderTransfer();
+      }
+      setTimeout(saveNext, 400);
+    };
+  }
+  function saveShow(id, text) {
+    var row = document.querySelector('#pc-list [data-id="' + id + '"]');
+    if (row) row.lastChild.textContent = text;
   }
   $("pc-save").addEventListener("click", function () {
     var sh = transferOf().shared;
@@ -3404,7 +3459,10 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
     var sh = Array.isArray(s.shared) ? s.shared : [];
     $("pc-card").hidden = !sh.length;
     $("pc-list").replaceChildren.apply($("pc-list"), sh.map(function (f) {
-      return fileRow(String(f.name), fmtBytes(Number(f.bytes) || 0), base + "file/" + (Number(f.id) >>> 0));
+      var id = Number(f.id) >>> 0, now = saving && saving.id === id && saving.pct < 100;
+      var row = fileRow(String(f.name), now ? saving.pct + "%" : fmtBytes(Number(f.bytes) || 0), function () { saveAll(toSave.concat([f])); });
+      row.dataset.id = id;
+      return row;
     }));
   }
 
@@ -3657,11 +3715,11 @@ a.frow:active .round { background: var(--pri-c); color: var(--on-pri-c); }
   $("install-hint").hidden = standalone;
   // An iPad says it is a Mac; a Mac has no touch screen.
   var apple = /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
-  $("install-hint").textContent = "To keep it on your home screen: " + (apple ? "tap Share, then Add to Home Screen." : "open the browser’s menu, then Add to Home screen.");
+  $("install-hint").textContent = "To keep it on your home screen: " + (apple ? "tap Share, then Add to Home Screen. It asks for the PIN there once more." : "open the browser’s menu, then Add to Home screen.");
 
   // The service worker (offline shell) exists only on a secure origin; plain HTTP skips it.
   if (window.isSecureContext && "serviceWorker" in navigator) {
-    navigator.serviceWorker.register(base + "sw.js", { scope: base }).catch(function () {});
+    navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(function () {});
   }
 
   applyTheme();
