@@ -12,10 +12,15 @@ $out = Join-Path $script:Root 'target\store\shots'
 New-Item -ItemType Directory -Force $out | Out-Null
 $back = Join-Path $script:Root 'packaging\store\backdrop.jpg'
 $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-function New-Backdrop {
+# -Calm: the picture out of focus, so that the island's own card is what one looks at.
+function New-Backdrop([switch]$Calm) {
     $f = New-Object System.Windows.Forms.Form
     $f.FormBorderStyle = 'None'; $f.StartPosition = 'Manual'; $f.ShowInTaskbar = $false; $f.Bounds = $b
     $img = [System.Drawing.Image]::FromFile($back); $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    if ($Calm) {
+        $tiny = New-Object System.Drawing.Bitmap $img, 40, 23; $img.Dispose(); $img = New-Object System.Drawing.Bitmap 240, 135
+        $g = [System.Drawing.Graphics]::FromImage($img); $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($tiny, -4, -4, 248, 143); $g.Dispose(); $tiny.Dispose()
+    }
     $g = [System.Drawing.Graphics]::FromImage($bmp); $g.InterpolationMode = 'HighQualityBicubic'; $g.DrawImage($img, 0, 0, $b.Width, $b.Height); $g.Dispose(); $img.Dispose()
     $f.BackgroundImage = $bmp
     [PiloxScreen]::ShowTopmostNoActivate($f.Handle, $b.X, $b.Y, $b.Width, $b.Height)
@@ -43,9 +48,9 @@ function Start-Song {
     Remove-Item $script:MediaStopFile -ErrorAction SilentlyContinue
     return Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mediasource.ps1'), '-Seconds', '40', '-StopFile', $script:MediaStopFile, '-Title', '"Moonlit"', '-Artist', '"Evening Light"', '-Tone', $wav, '-Art', $art, '-StartAt', '76', '-AppId', $script:SongId, '-Album', '"Winter Nights"')
 }
-function Get-Shot([string]$name, [string[]]$arguments, [double]$at, [string]$extra = '', [switch]$Media, [switch]$Settings, [string]$Theme = 'liquid-glass') {
+function Get-Shot([string]$name, [string[]]$arguments, [double]$at, [string]$extra = '', [switch]$Media, [switch]$Settings, [string]$Theme = 'liquid-glass', [switch]$Calm) {
     $restore = Use-DefaultSettings ('{ ' + $extra + ' "real_glass": true, "theme": "' + $Theme + '", "mode": "notch", "monitor": "primary", "island_visibility": "always", "exclude_from_capture": false, "game_mode": "off" }')
-    $form = New-Backdrop; $src = $null
+    $form = New-Backdrop -Calm:$Calm; $src = $null
     try {
         Wait-Pumping 500
         # Mochi awake, also when nobody has touched the PC for long.
@@ -123,12 +128,12 @@ $glass = Get-Block 'clock 0 0 clear', 'nowplaying 1 0 clear', 'calendar 0 1 clea
 $dark = Get-Block 'nowplaying 0 0 dark', 'reminders 1 0 dark', 'stats 0 1 dark', 'battery 0 2 dark', 'world 1 2 dark'
 $light = Get-Block 'clock 0 0 white', 'nowplaying 1 0 blush', 'calendar 0 1 white', 'visualizer 0 2.5 blush'
 $plain = '"mochi": true, "clocks": [],'
-if ($Only -in 0, 1) { Get-Shot '1_music' @('--view', 'music') 6.5 $plain -Media }
-if ($Only -in 0, 2) { Get-Shot '2_controls' @('--view', 'controls') 5 $plain }
+if ($Only -in 0, 1) { Get-Shot '1_music' @('--view', 'music') 6.5 $plain -Media -Calm }
+if ($Only -in 0, 2) { Get-Shot '2_controls' @('--view', 'controls') 5 $plain -Calm }
 if ($Only -in 0, 3) { Get-Shot '3_widgets' @('--view', 'compact') 14 "$plain `"clocks_on_top`": true, `"widgets`": [ $dark ]," -Media }
 if ($Only -in 0, 4) { Get-Shot '4_settings' @('--view', 'desktop') 5 $plain -Settings }
 if ($Only -in 0, 5) { Get-GlassShot '5_glass' $glass }
 if ($Only -in 0, 6) { Get-Shot '6_light' @('--view', 'compact') 6.5 "$plain `"clocks_on_top`": true, `"widgets`": [ $light ]," -Media }
-if ($Only -in 0, 7) { Get-Shot '7_focus' @('--view', 'focus') 5 $plain }
-if ($Only -in 0, 8) { foreach ($t in 'clear', 'black', 'tide', 'dusk', 'ember', 'sakura') { Get-Shot "8_$t" @('--view', 'controls') 4 $plain -Theme $t } }
+if ($Only -in 0, 7) { Get-Shot '7_focus' @('--view', 'focus') 5 $plain -Calm }
+if ($Only -in 0, 8) { foreach ($t in 'clear', 'black', 'tide', 'dusk', 'ember', 'sakura') { Get-Shot "8_$t" @('--view', 'controls') 4 $plain -Theme $t -Calm } }
 Write-Host $out

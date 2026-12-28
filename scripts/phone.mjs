@@ -29,6 +29,8 @@ try {
   const more = mode==='link' ? await import('./phonelink.mjs') : null, heard = more && await more.listen(url); if (heard) url = heard.url;
   const rep={}; await size(390,844); await cdp('Page.navigate',{url:url+'pair#'+pin()}); await sleep(3000);
   if (more) { await more.link({url,out,cdp,ev,sleep,keyFile,heard}); ws.close(); ch.kill(); await sleep(300); process.exit(); }
+  // This PC's own name stays out of the pictures.
+  await ev(`(()=>{const n=document.getElementById('kv-pc').textContent.trim();if(!n)return;const fix=()=>{const w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);let x;while(x=w.nextNode())if(x.data.includes(n))x.data=x.data.replaceAll(n,'My PC')};fix();new MutationObserver(fix).observe(document.body,{subtree:true,childList:true,characterData:true})})()`);
   await ev(`localStorage.setItem('pilox.theme','dark');document.querySelector('[data-theme-pick=dark]').click()`);
   for (const tab of ['home','control','apps','transfer','system']) { await ev(`document.querySelector('.dock [data-tab=${tab}]').click()`); await sleep(tab==='apps'||tab==='system'?1700:700); await shot('dark_'+tab); rep[tab]=JSON.parse(await ev(audit)); }
   await ev(`document.querySelector('[data-theme-pick=light]').click()`); await sleep(300);

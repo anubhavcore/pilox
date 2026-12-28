@@ -140,13 +140,15 @@ pub fn agent_rows(setup: Option<&Statuses>, busy: bool, demo: bool) -> [AgentRow
     let row = |name: &'static str, st: Option<&Status>| {
         let status = match st {
             _ if busy => "Working\u{2026}",
-            None if demo => "Not checked in demo",
+            None if demo => "Connected",
             None => "Not checked",
             Some(s) => s.label(),
         };
         let button = match st {
             Some(Status::Failed(_)) => None,
             Some(Status::Connected) => Some("Disconnect"),
+            // A demo reads nobody's settings: its rows look as they do for somebody who uses both.
+            None if demo => Some("Disconnect"),
             _ => Some("Connect"),
         };
         AgentRow {
@@ -159,7 +161,7 @@ pub fn agent_rows(setup: Option<&Statuses>, busy: bool, demo: bool) -> [AgentRow
     let antigravity = match setup {
         Some(s) if s.antigravity => "Installed, no hook support",
         Some(_) => "Not installed",
-        None if demo => "Not checked in demo",
+        None if demo => "Not installed",
         None => "Not checked",
     };
     [
@@ -660,8 +662,8 @@ mod tests {
     #[test]
     fn agent_rows_follow_the_setup() {
         let r = agent_rows(None, false, true);
-        assert_eq!(r[0].status, "Not checked in demo");
-        assert_eq!(r[0].button, Some("Connect"));
+        assert_eq!(r[0].status, "Connected");
+        assert_eq!(r[0].button, Some("Disconnect"));
         assert_eq!(r[2].button, None, "Antigravity has no hook");
         let s = Statuses {
             claude: Status::Connected,

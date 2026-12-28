@@ -3,7 +3,8 @@
 # the pictures are no gate, and Chrome is not Safari. $env:PILOX_EXE as in look.ps1.
 # -Link instead sends a file each way, watches the live screen and listens, each on its own sealed connection, and
 # compares what arrived; exit 1 when something did not. -Slow <n> makes the browser's processor n times slower.
-param([switch]$Touch, [switch]$Link, [int]$Slow = 1)
+# -Song plays the made-up song of store_shots.ps1 (run that one first): for the README's picture.
+param([switch]$Touch, [switch]$Link, [int]$Slow = 1, [switch]$Song)
 . (Join-Path $PSScriptRoot 'native.ps1')
 $out = Join-Path $script:Root 'target\phone'
 # A fresh folder: Chrome's old profile would still name the last run's port.
@@ -11,9 +12,14 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out | Out-Null
 $t0 = Get-Date
 $restore = Use-DefaultSettings '{ "mochi": false, "clocks": [], "theme": "liquid-glass", "monitor": "primary", "island_visibility": "always", "game_mode": "off" }'
-$src = Start-MediaSource 70
+$media = Get-TestMediaArgs
+if ($Song) {
+    $m = Join-Path $script:Root 'target\media'; $media = '--media-source', 'Pilox.Song'
+    Remove-Item $script:MediaStopFile -ErrorAction SilentlyContinue
+    $src = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mediasource.ps1'), '-Seconds', '70', '-StopFile', $script:MediaStopFile, '-Title', '"Moonlit"', '-Artist', '"Evening Light"', '-Tone', "$m\song.wav", '-Art', "$m\song.png", '-StartAt', '76', '-AppId', 'Pilox.Song'
+} else { $src = Start-MediaSource 70 }
 try {
-    [void](Start-Pilox (@('--demo', '68', '--scenario', $(if ($Link) { 'deckoffer' } else { 'deckshow' })) + (Get-TestMediaArgs)))
+    [void](Start-Pilox (@('--demo', '68', '--scenario', $(if ($Link) { 'deckoffer' } else { 'deckshow' })) + $media))
     # After the start, which empties the test folder; it is offered 10 s in.
     if ($Link) {
         $offer = Join-Path $script:TestDataDir 'offer'

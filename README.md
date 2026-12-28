@@ -2,55 +2,79 @@
 
 <h1 align="center">Pilox</h1>
 
-<p align="center">A small glass island at the top of your Windows 11 screen.<br>
-Music, reminders, files, clipboard and your phone, one glance away.</p>
+<p align="center"><b>See what your AI is doing, and say yes or no, without leaving the app you are in.</b><br>
+A small glass island at the top of your Windows 11 screen, for Claude Code, Codex and the rest of your day.</p>
 
-![A desktop with Pilox: the island with the cat Mochi at the top, glass widgets for the clock, the song, the calendar and the sound on the left](docs/images/glass.jpg)
+<p align="center"><a href="#install">Install</a> · <a href="#your-ai-from-any-app">How it works</a> · <a href="#private">Privacy</a> · <a href="#build-it-yourself">Build it yourself</a></p>
 
-Pilox stays out of the way until something happens, then shows it: the song that is playing, a reminder that is
-due, your headphones' battery. Click it, and it opens into a panel with the things you use all day.
+![Somebody plans a trip in a notes app. The island at the top shows Claude Code at work, then asks whether it may run a command. One click on Allow, it goes on, and the island says that it has finished.](docs/images/agent.gif)
 
-It is free and open source (GPL-3.0). No account, no ads, no tracking.
+You give Claude Code a task and go and do something else. Ten minutes later you look back. It stopped after one minute,
+and it has been waiting for your OK ever since.
 
-## What it does
+Pilox ends that. Your agent works in the background, and the island tells you when it needs you.
+
+## Your AI, from any app
+
+- **It asks, you answer.** The island comes down with the whole command, and with Allow and Deny. You never look for the
+  right window.
+- **You see how far it is.** A ring fills as the agent finishes its steps. Click the island for every session: its
+  project, its step, and how long it has been at it.
+- **You know when it is done.** A short note, wherever you are. Click a session to go to its window.
+- **You see what is left.** The part of your usage limit that Claude Code or Codex has spent, and when it starts again.
+
+![The Agents tab: Claude Code is at step 3 of 5 in one project, Codex at step 1 of 4 in another, and a third is done](docs/images/agents.jpg)
+
+**To start:** install Pilox, open Settings › AI Agents and press Connect. Codex asks you to trust the connection once, with
+`/hooks`.
+
+By default the island hides until something needs you. To keep the progress in view all the time, set Settings › Island ›
+Visibility to Always.
+
+**You stay in charge.** A command is always shown whole, so Allow runs exactly what you see. When one is too long for the
+island, or when you do not answer within 80 seconds, the agent asks in its own window as it always did. Pilox never
+stores your prompts or your code.
+
+## And the rest of your day
+
+![A desktop with Pilox: the island at the top with the cat Mochi, and glass widgets for the clock, the song, the calendar and the sound](docs/images/glass.jpg)
 
 | Music | Controls | Focus |
 |---|---|---|
 | ![The Music tab](docs/images/music.jpg) | ![The Controls tab](docs/images/controls.jpg) | ![The Focus tab](docs/images/focus.jpg) |
 
-- **Music:** cover, title, controls and moving bars for whatever plays, with lyrics if you want them.
-- **Clipboard history** that stays on your PC.
-- **A shelf for files:** drop them in, drag them out later.
+- **Music** from any app, with lyrics if you want them.
 - **Reminders in plain words:** `in 20m`, `at 5pm`, `tomorrow 9:00 call Sam`.
+- **Clipboard history** and **a shelf for files:** drop them in, drag them out later.
 - **Quick controls:** volume, brightness, Wi-Fi, Bluetooth, power mode, microphone.
 - **Screen tools:** screenshot, region snip, colour picker and screen recording.
-- **Desktop widgets:** clock, world time, weather, battery, calendar, focus timer, reminders, photo, system stats,
-  now playing and a music visualiser.
-- **Your phone as a remote:** trackpad, keyboard, live screen, sound, files and apps, in the phone's browser.
+- **Eleven desktop widgets,** from the clock and the weather to system stats.
 - **A dock** in place of the Windows taskbar, and picture or video wallpapers. Both are off until you choose them.
-- **For developers:** see what Claude Code and Codex are doing, and allow or deny what they ask for.
-- **Mochi**, a cat who lives in the island, puts on headphones when music plays and falls asleep when you leave. You
-  can switch Mochi off.
+- **Mochi,** the cat in the island. Mochi types while your agent works, waves when it needs you, and falls asleep when you
+  leave. You can switch Mochi off.
 
-## Make it yours
+### Your phone is the remote
 
-Widgets come in clear glass, black, white and pink, and snap to a grid so that they always line up.
+Trackpad, keyboard, live screen, sound, files and apps, in your phone's browser. There is no app to install.
+
+![The remote on a phone: music and volume, the trackpad, and sending text and files](docs/images/phone.jpg)
+
+### Make it yours
+
+Widgets come in clear glass, black, white and pink, and snap to a grid so that they always line up. The island has ten
+themes.
 
 | Black | White and pink |
 |---|---|
 | ![Black widgets](docs/images/widgets-dark.jpg) | ![White and pink widgets](docs/images/widgets-light.jpg) |
 
-The island has ten themes. Liquid Glass is the first; here are six of the others.
-
-| Clear | Black | Tide |
+| Tide | Dusk | Black |
 |---|---|---|
-| ![The theme Clear](docs/images/theme-clear.jpg) | ![The theme Black](docs/images/theme-black.jpg) | ![The theme Tide](docs/images/theme-tide.jpg) |
-| **Dusk** | **Ember** | **Sakura** |
-| ![The theme Dusk](docs/images/theme-dusk.jpg) | ![The theme Ember](docs/images/theme-ember.jpg) | ![The theme Sakura](docs/images/theme-sakura.jpg) |
+| ![The theme Tide](docs/images/theme-tide.jpg) | ![The theme Dusk](docs/images/theme-dusk.jpg) | ![The theme Black](docs/images/theme-black.jpg) |
 
 ## Install
 
-You need a 64-bit PC with Windows 11.
+Pilox is free and open source (GPL-3.0): no account, no ads, no tracking. You need a 64-bit PC with Windows 11.
 
 1. Download `PiloxSetup.exe` from [Releases](../../releases).
 2. Start it. It installs Pilox for you alone and needs no administrator rights.
@@ -126,8 +150,9 @@ Wi-Fi and can change its traffic could swap that page for their own. How it work
 
 ### Claude Code and Codex
 
-Pilox sees them only after you press Connect in Settings › AI Agents. That adds an entry to their own settings, and
-Disconnect removes it. Codex runs the new entry only after you have trusted it once with `/hooks`.
+Pilox sees them only after you press Connect. That adds an entry to their own settings, and Disconnect removes it. The
+agents then tell Pilox their state, the project's folder and, for a request, the command or the file. It all stays on
+your PC, and only programs of your own Windows account can talk to Pilox.
 
 ## Good to know
 
