@@ -1,5 +1,6 @@
-# The pictures for the Store listing: target\store\shots\1_music.png ... (1920 x 1080), about 90 s.
-#   -Only 5   one picture (its number)
+# The pictures for the Store listing: target\store\shots\1_music.png ... (1920 x 1080), about 2 min.
+#   -Only 5   one picture (its number; 8: the island in six other themes)
+# README.md's pictures in docs\images are cut from the same ones.
 # Pilox runs as a test instance over a full-screen backdrop of this script's own, so nothing of the
 # owner's desktop is in them; the song is the test source's. -Exe-like overrides: $env:PILOX_EXE.
 # 5_glass changes the wallpaper for about 7 s (Clear widgets bend the desktop itself) and gives it back.
@@ -25,6 +26,7 @@ function Show-OnTop([string]$class) {
     $w = Find-PiloxWindow $class; $r = New-Object PiloxNative+RECT; [void][PiloxNative]::GetWindowRect($w, [ref]$r)
     [PiloxScreen]::ShowTopmostNoActivate($w, $r.Left, $r.Top, $r.Right - $r.Left, $r.Bottom - $r.Top)
 }
+$script:SongId = 'Pilox.Song'
 # A song that does not exist, with a cover cut from the backdrop: no artist's name in the listing.
 function Start-Song {
     $dir = Join-Path $script:Root 'target\media'; New-Item -ItemType Directory -Force $dir | Out-Null
@@ -37,18 +39,18 @@ function Start-Song {
         $w.Write([int]$rate); $w.Write([int](2 * $rate)); $w.Write([int16]2); $w.Write([int16]16); $w.Write([Text.Encoding]::ASCII.GetBytes('data')); $w.Write([int](2 * $n)); $w.Write($data); $w.Dispose()
     }
     $img = [System.Drawing.Image]::FromFile($back); $c = New-Object System.Drawing.Bitmap 512, 512; $g = [System.Drawing.Graphics]::FromImage($c)
-    $g.DrawImage($img, (New-Object System.Drawing.Rectangle 0, 0, 512, 512), (New-Object System.Drawing.Rectangle 1290, 330, 900, 900), 'Pixel'); $g.Dispose(); $img.Dispose(); $c.Save($art); $c.Dispose()
+    $g.DrawImage($img, (New-Object System.Drawing.Rectangle 0, 0, 512, 512), (New-Object System.Drawing.Rectangle 1400, 0, 560, 560), 'Pixel'); $g.Dispose(); $img.Dispose(); $c.Save($art); $c.Dispose()
     Remove-Item $script:MediaStopFile -ErrorAction SilentlyContinue
-    return Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mediasource.ps1'), '-Seconds', '40', '-StopFile', $script:MediaStopFile, '-Title', '"Purple Hills"', '-Artist', '"Evening Light"', '-Tone', $wav, '-Art', $art, '-StartAt', '76')
+    return Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $PSScriptRoot 'mediasource.ps1'), '-Seconds', '40', '-StopFile', $script:MediaStopFile, '-Title', '"Moonlit"', '-Artist', '"Evening Light"', '-Tone', $wav, '-Art', $art, '-StartAt', '76', '-AppId', $script:SongId, '-Album', '"Winter Nights"')
 }
-function Get-Shot([string]$name, [string[]]$arguments, [double]$at, [string]$extra = '', [switch]$Media, [switch]$Settings) {
-    $restore = Use-DefaultSettings ('{ ' + $extra + ' "real_glass": true, "theme": "liquid-glass", "mode": "notch", "monitor": "primary", "island_visibility": "always", "exclude_from_capture": false, "game_mode": "off" }')
+function Get-Shot([string]$name, [string[]]$arguments, [double]$at, [string]$extra = '', [switch]$Media, [switch]$Settings, [string]$Theme = 'liquid-glass') {
+    $restore = Use-DefaultSettings ('{ ' + $extra + ' "real_glass": true, "theme": "' + $Theme + '", "mode": "notch", "monitor": "primary", "island_visibility": "always", "exclude_from_capture": false, "game_mode": "off" }')
     $form = New-Backdrop; $src = $null
     try {
         Wait-Pumping 500
         # Mochi awake, also when nobody has touched the PC for long.
         $a = @('--lens-still', '--mochi', 'calm') + $arguments
-        if ($Media) { $src = Start-Song; $a += (Get-TestMediaArgs) }
+        if ($Media) { $src = Start-Song; $a += @('--media-source', $script:SongId) }
         [void](Start-Pilox $a); Wait-Pumping ([int]($at * 1000))
         if ($Settings) {
             # Over the backdrop, which lies over the Windows taskbar: that one may be out.
@@ -81,11 +83,11 @@ public static class PiloxThumb {
     $before = & $own
     $data = Join-Path $script:Root 'target\wallpaperdata'; New-Item -ItemType Directory -Force $data | Out-Null
     $restore = Use-DefaultSettings ('{ "mochi": true, "clocks": [], "widgets": [ ' + $widgets + ' ], "real_glass": true, "theme": "liquid-glass", "mode": "notch", "monitor": "primary", "island_visibility": "always", "exclude_from_capture": false, "game_mode": "off" }')
-    $form = $null; $p = $null
+    $form = New-Backdrop; $src = $null; $p = $null
     try {
-        $p = Start-Pilox @('--lens-still', '--mochi', 'calm', '--demo', '17', '--scenario', 'wallpaper', '--wallpaper', "`"$back`"", '--data-dir', "`"$data`"")
+        Wait-Pumping 500; $src = Start-Song
+        $p = Start-Pilox @('--lens-still', '--mochi', 'calm', '--media-source', $script:SongId, '--demo', '17', '--scenario', 'wallpaper', '--wallpaper', "`"$back`"", '--data-dir', "`"$data`"")
         Wait-Pumping 9000
-        $form = New-Backdrop
         [PiloxThumb]::Show($form.Handle, (Find-PiloxWindow 'PiloxWidgets'), $b.Width, $b.Height)
         Show-OnTop 'PiloxSurface'
         Wait-Pumping 1200
@@ -98,16 +100,35 @@ public static class PiloxThumb {
         if ($form) { $form.Close() }
         # Never stopped early: its last step gives the owner's wallpaper back.
         if ($p -and -not $p.WaitForExit(20000)) { Write-Host 'the wallpaper run did not end by itself' }
-        Stop-Pilox; & $restore
+        Stop-Pilox; if ($src) { Stop-MediaSource $src }; & $restore
         if ((& $own) -ne $before) { Write-Host "FAIL: the wallpaper is not the owner's again: $before" }
     }
 }
-$plate = { param($k, $x, $y, $p) '{ "kind": "' + $k + '", "bento": true, "look": { "enabled": true, "plate": "' + $p + '", "plate_opacity": 1.0, "anchor": { "x": ' + $x + ', "y": ' + $y + ' } } }' }
-$cells = @((& $plate 'clock' 0.03 0.93 'dark'), (& $plate 'battery' 0.19 0.93 'dark'), (& $plate 'calendar' 0.45 0.93 'dark'), (& $plate 'timer' 0.8 0.93 'dark'), (& $plate 'world' 0.97 0.93 'dark')) -join ', '
-if ($Only -in 0, 1) { Get-Shot '1_music' @('--view', 'music') 6.5 '"mochi": true, "clocks": [],' -Media }
-if ($Only -in 0, 2) { Get-Shot '2_controls' @('--view', 'controls') 5 '"mochi": true, "clocks": [],' }
-if ($Only -in 0, 3) { Get-Shot '3_widgets' @('--view', 'compact') 5 "`"mochi`": true, `"clocks`": [], `"clocks_on_top`": true, `"widgets`": [ $cells ]," }
-if ($Only -in 0, 4) { Get-Shot '4_settings' @('--view', 'desktop') 5 '"mochi": true, "clocks": [],' -Settings }
-$glass = @((& $plate 'battery' 0.36 0.4 'clear'), (& $plate 'timer' 0.5 0.4 'clear'), (& $plate 'world' 0.64 0.4 'clear'), (& $plate 'calendar' 0.36 0.66 'clear'), (& $plate 'reminders' 0.64 0.6 'clear')) -join ', '
+# The widgets on Pilox's own grid (src/modules/widgets/grid.rs): cards of 158, 12 apart, from 32, 24. Every picture has
+# one full block, two squares wide and three rows tall, over the dark side of the backdrop: the figure stays free.
+$f = New-Object System.Windows.Forms.Form; $dip = [PiloxNative]::GetDpiForWindow($f.Handle) / 96; $f.Dispose()
+$w = $b.Width / $dip; $h = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Height / $dip
+$sizes = @{ calendar = 328, 243; visualizer = 328, 73; stats = 328, 158 }
+# Each card: "kind column row look".
+function Get-Block([string[]]$cards) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    @($cards | ForEach-Object {
+        $kind, $col, $row, $p = $_ -split ' '
+        $size = if ($sizes[$kind]) { $sizes[$kind] } else { 158, 158 }
+        $x = ((32 + 170 * [int]$col + $size[0] / 2) / $w).ToString('0.#####', $inv); $y = ((24 + 170 * [double]::Parse($row, $inv) + $size[1] / 2) / $h).ToString('0.#####', $inv)
+        '{ "kind": "' + $kind + '", "bento": true, "look": { "enabled": true, "plate": "' + $p + '", "plate_opacity": 1.0, "anchor": { "x": ' + $x + ', "y": ' + $y + ' } } }'
+    }) -join ', '
+}
+$glass = Get-Block 'clock 0 0 clear', 'nowplaying 1 0 clear', 'calendar 0 1 clear', 'visualizer 0 2.5 clear'
+$dark = Get-Block 'nowplaying 0 0 dark', 'reminders 1 0 dark', 'stats 0 1 dark', 'battery 0 2 dark', 'world 1 2 dark'
+$light = Get-Block 'clock 0 0 white', 'nowplaying 1 0 blush', 'calendar 0 1 white', 'visualizer 0 2.5 blush'
+$plain = '"mochi": true, "clocks": [],'
+if ($Only -in 0, 1) { Get-Shot '1_music' @('--view', 'music') 6.5 $plain -Media }
+if ($Only -in 0, 2) { Get-Shot '2_controls' @('--view', 'controls') 5 $plain }
+if ($Only -in 0, 3) { Get-Shot '3_widgets' @('--view', 'compact') 14 "$plain `"clocks_on_top`": true, `"widgets`": [ $dark ]," -Media }
+if ($Only -in 0, 4) { Get-Shot '4_settings' @('--view', 'desktop') 5 $plain -Settings }
 if ($Only -in 0, 5) { Get-GlassShot '5_glass' $glass }
+if ($Only -in 0, 6) { Get-Shot '6_light' @('--view', 'compact') 6.5 "$plain `"clocks_on_top`": true, `"widgets`": [ $light ]," -Media }
+if ($Only -in 0, 7) { Get-Shot '7_focus' @('--view', 'focus') 5 $plain }
+if ($Only -in 0, 8) { foreach ($t in 'clear', 'black', 'tide', 'dusk', 'ember', 'sakura') { Get-Shot "8_$t" @('--view', 'controls') 4 $plain -Theme $t } }
 Write-Host $out

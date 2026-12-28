@@ -31,6 +31,9 @@ Bahnschrift, Segoe UI and Segoe Fluent Icons are used from Windows and are not p
 Mochi's drawing, `assets/mochi/source/mochi_sheet.png`, was made for Pilox by its author with Google's generative
 AI (the file says so itself). `scripts/mochi_rig.py` cuts it into the parts in `assets/mochi/rig`.
 
+The picture behind the screenshots, `packaging/store/backdrop.jpg` (also seen in `docs/images`), was supplied by Pilox's
+author. It is not part of the program.
+
 `scripts/package.ps1` puts all of these texts, with each library's own, into the file
 THIRD-PARTY-NOTICES.txt that goes with every download.
 

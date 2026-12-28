@@ -5,8 +5,14 @@
 # -StopFile appears, then stops and releases the player in a finally block. -RetitleAt changes
 # the title after that many seconds (a track change, which raises the island's alert). -PauseAt
 # pauses playback after that many seconds and keeps the paused session alive until the end.
-# -Title, -Artist, -Tone (a .wav), -Art (a .png) and -StartAt (s): another song (store_shots.ps1).
-param([int]$Seconds = 60, [string]$StopFile = '', [int]$RetitleAt = 0, [int]$PauseAt = 0, [string]$Title = 'Pilox Test Tone', [string]$Artist = 'Pilox Builder', [string]$Tone = '', [string]$Art = '', [int]$StartAt = 0)
+# -Title, -Artist, -Tone (a .wav), -Art (a .png) and -StartAt (s): another song, with
+# -Album, and -AppId: under another name than PowerShell's (store_shots.ps1).
+param([int]$Seconds = 60, [string]$StopFile = '', [int]$RetitleAt = 0, [int]$PauseAt = 0, [string]$Title = 'Pilox Test Tone', [string]$Artist = 'Pilox Builder', [string]$Tone = '', [string]$Art = '', [int]$StartAt = 0, [string]$AppId = '', [string]$Album = 'Gates')
+if ($AppId) {
+    # The session's owner as Windows names it: with one that no program has, the cover carries no app's icon.
+    Add-Type -Namespace Pilox -Name Id -MemberDefinition '[DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)] public static extern void SetCurrentProcessExplicitAppUserModelID(string id);'
+    [Pilox.Id]::SetCurrentProcessExplicitAppUserModelID($AppId)
+}
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -69,7 +75,7 @@ try {
     $props.Type = [Windows.Media.MediaPlaybackType]::Music
     $props.MusicProperties.Title = $Title
     $props.MusicProperties.Artist = $Artist
-    $props.MusicProperties.AlbumTitle = 'Gates'
+    $props.MusicProperties.AlbumTitle = $Album
     $props.Thumbnail = [Windows.Storage.Streams.RandomAccessStreamReference]::CreateFromFile($pngFile)
     $item.ApplyDisplayProperties($props)
 

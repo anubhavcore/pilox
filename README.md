@@ -5,7 +5,7 @@
 <p align="center">A small glass island at the top of your Windows 11 screen.<br>
 Music, reminders, files, clipboard and your phone, one glance away.</p>
 
-![The island with the cat Mochi, over glass widgets for power, focus, world time, calendar and reminders](docs/images/glass.jpg)
+![A desktop with Pilox: the island with the cat Mochi at the top, glass widgets for the clock, the song, the calendar and the sound on the left](docs/images/glass.jpg)
 
 Pilox stays out of the way until something happens, then shows it: the song that is playing, a reminder that is
 due, your headphones' battery. Click it, and it opens into a panel with the things you use all day.
@@ -14,10 +14,9 @@ It is free and open source (GPL-3.0). No account, no ads, no tracking.
 
 ## What it does
 
-| | |
-|---|---|
-| ![The Music tab](docs/images/music.jpg) | ![The Controls tab](docs/images/controls.jpg) |
-| ![Widgets on the desktop](docs/images/widgets.jpg) | ![The Settings window](docs/images/settings.jpg) |
+| Music | Controls | Focus |
+|---|---|---|
+| ![The Music tab](docs/images/music.jpg) | ![The Controls tab](docs/images/controls.jpg) | ![The Focus tab](docs/images/focus.jpg) |
 
 - **Music:** cover, title, controls and moving bars for whatever plays, with lyrics if you want them.
 - **Clipboard history** that stays on your PC.
@@ -32,6 +31,22 @@ It is free and open source (GPL-3.0). No account, no ads, no tracking.
 - **For developers:** see what Claude Code and Codex are doing, and allow or deny what they ask for.
 - **Mochi**, a cat who lives in the island, puts on headphones when music plays and falls asleep when you leave. You
   can switch Mochi off.
+
+## Make it yours
+
+Widgets come in clear glass, black, white and pink, and snap to a grid so that they always line up.
+
+| Black | White and pink |
+|---|---|
+| ![Black widgets](docs/images/widgets-dark.jpg) | ![White and pink widgets](docs/images/widgets-light.jpg) |
+
+The island has ten themes. Liquid Glass is the first; here are six of the others.
+
+| Clear | Black | Tide |
+|---|---|---|
+| ![The theme Clear](docs/images/theme-clear.jpg) | ![The theme Black](docs/images/theme-black.jpg) | ![The theme Tide](docs/images/theme-tide.jpg) |
+| **Dusk** | **Ember** | **Sakura** |
+| ![The theme Dusk](docs/images/theme-dusk.jpg) | ![The theme Ember](docs/images/theme-ember.jpg) | ![The theme Sakura](docs/images/theme-sakura.jpg) |
 
 ## Install
 
@@ -64,6 +79,8 @@ If your keyboard types a character with one of these, Pilox adds Shift or the Wi
 keys in use, and you can switch them all off there.
 
 Everything else is behind the gear in the island, or a right-click on the tray icon.
+
+![The Settings window](docs/images/settings.jpg)
 
 ## Light
 
@@ -102,8 +119,9 @@ Settings › Remote shows a code for your phone's camera. Your PC asks before it
 a key of its own, and you can remove one phone without touching the others.
 
 The connection is encrypted, so somebody who listens on the Wi-Fi learns only when and how much is sent. **Use it only
-on Wi-Fi you trust, all the same.** Your phone loads the remote's page over plain HTTP, and somebody who can change the
-network's traffic could swap that page for their own. How it works is in
+on Wi-Fi you trust, all the same.** Pilox listens only on your own network, not on the internet, and by default it stays off on
+a network that Windows calls public. But your phone loads the remote's page over plain HTTP, so somebody who is on the same
+Wi-Fi and can change its traffic could swap that page for their own. How it works is in
 [ARCHITECTURE.md](docs/ARCHITECTURE.md), section 9.4.
 
 ### Claude Code and Codex
