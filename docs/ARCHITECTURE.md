@@ -497,7 +497,9 @@ follows the body's width and the pointer.
 * The surface is excluded from capture while a lens runs, or the glass would show itself: the
   island is missing from screenshots, recordings and shares. Frames stay in GPU memory.
 * Off: Settings › Island › Real Liquid Glass (`real_glass`). `--lens-still` keeps the first look and
-  lifts the exclusion, for screenshots. Gate: `scripts/lens.ps1`.
+  lifts the exclusion, for screenshots. In a test instance `--film <window>` makes the glass look at that window
+  instead of the screen, so that it stays live and may be photographed, and `--dpi <n>` draws everything for that
+  scale (`scripts/readme_shots.ps1`). Gate: `scripts/lens.ps1`.
 * The dock and the Settings window have lenses of their own; those windows are excluded from capture
   meanwhile, like the island. A lens takes the desktop around its window again when the window moves.
 * **One of everything** (round 5): all lenses and the widgets' panes share one device (`Core::lease`; a

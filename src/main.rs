@@ -33,6 +33,14 @@ fn run() -> i32 {
 
     // A scripted run never puts a dialog on screen or opens the owner's island.
     let scripted = opts.demo.is_some() || platform::instance::test();
+    if platform::instance::test() {
+        if let Some(w) = opts.film {
+            platform::wgc::film(w);
+        }
+        if let Some(dpi) = opts.dpi {
+            platform::monitor::draw_at(dpi);
+        }
+    }
     let failed = || {
         if !scripted {
             platform::start_failed_box();

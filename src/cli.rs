@@ -159,6 +159,11 @@ pub struct Options {
     /// `--lens-still` (screenshot aid): the real glass keeps its first look at the desktop and
     /// lets captures see the island.
     pub lens_still: bool,
+    /// `--film <window>` (a test instance; scripts\readme_shots.ps1): the glass looks at this window
+    /// instead of the screen, and captures see Pilox while its glass moves.
+    pub film: Option<isize>,
+    /// `--dpi <n>` (a test instance): everything drawn for this scale, for large pictures.
+    pub dpi: Option<u32>,
     /// `--hover-at <x,y>` (screenshot aid): the highlight of the button at this card-local DIP
     /// point, as if the pointer were there (the scripts never move the mouse).
     pub hover_at: Option<(f32, f32)>,
@@ -270,6 +275,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Options {
             "--web-local" => o.web_local = true,
             "--log-lyrics" => o.log_lyrics = true,
             "--lens-still" => o.lens_still = true,
+            "--film" => o.film = it.next().and_then(|v| v.parse().ok()),
+            "--dpi" => o.dpi = it.next().and_then(|v| v.parse().ok()),
             "--drop-zones" => o.drop_zones = true,
             "--wallpaper" => o.wallpaper = it.next(),
             "--mochi" => {
@@ -355,6 +362,9 @@ mod tests {
         assert_eq!(p(&["--hover-at", "60,50"]).hover_at, Some((60.0, 50.0)));
         assert_eq!(p(&["--hover-at", "60"]).hover_at, None);
         assert!(p(&["--lens-still"]).lens_still && !p(&[]).lens_still);
+        assert_eq!(p(&["--film", "4711"]).film, Some(4711));
+        assert_eq!(p(&["--film", "x"]).film, None);
+        assert_eq!(p(&["--dpi", "336"]).dpi, Some(336));
         assert_eq!(p(&["--tuck-freeze", "7"]).tuck_freeze, Some(1.0));
         assert_eq!(p(&["--tuck-freeze", "x"]).tuck_freeze, None);
         let o = p(&["--demo", "--offset-x", "400"]);

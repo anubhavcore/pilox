@@ -1,6 +1,5 @@
 # The pictures for the Store listing: target\store\shots\1_music.png ... (1920 x 1080), about 2 min.
 #   -Only 5   one picture (its number; 8: the island in six other themes)
-# README.md's pictures in docs\images are cut from the same ones.
 # Pilox runs as a test instance over a full-screen backdrop of this script's own, so nothing of the
 # owner's desktop is in them; the song is the test source's. -Exe-like overrides: $env:PILOX_EXE.
 # 5_glass changes the wallpaper for about 7 s (Clear widgets bend the desktop itself) and gives it back.

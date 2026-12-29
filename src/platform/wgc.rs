@@ -4,7 +4,7 @@
 //! returns. Nothing here is created at start-up. `RecordCapture` (Step 3b) is the recorder's
 //! running session on the recorder's own device, alive only while a recording runs.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use windows::core::{Interface, Result, HSTRING};
@@ -90,8 +90,26 @@ pub fn monitor_of(hwnd_raw: isize) -> Option<(isize, RECT)> {
     }
 }
 
+/// `--film` (a test instance): the full-screen window that the glass looks at instead of the
+/// screen. Pilox itself is then not in the picture, so it need not hide from captures, and
+/// another program can film the glass while it moves. 0: none.
+static FILM: AtomicIsize = AtomicIsize::new(0);
+
+/// Main thread, before the first glass.
+pub fn film(hwnd: isize) {
+    FILM.store(hwnd, Ordering::Relaxed);
+}
+
+pub fn filmed() -> bool {
+    FILM.load(Ordering::Relaxed) != 0
+}
+
 /// The capture item of `monitor` and its size, after the support check and the size bounds.
 pub(super) fn monitor_item(monitor: isize) -> Result<(GraphicsCaptureItem, SizeInt32)> {
+    let film = FILM.load(Ordering::Relaxed);
+    if film != 0 {
+        return window_item(film);
+    }
     if !supported()? {
         return Err(E_NOTIMPL.into());
     }

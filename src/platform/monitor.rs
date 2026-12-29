@@ -2,6 +2,8 @@
 //! rectangle, horizontally centred on the chosen monitor's top-centre anchor with their top on
 //! the monitor's top edge. Notch vs Floating only moves the island inside that rectangle.
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use windows::core::BOOL;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -16,6 +18,22 @@ pub const WINDOW_W_DIP: f32 = 520.0;
 pub const WINDOW_H_DIP: f32 = 360.0;
 /// Monitors considered for `MonitorPick::Index`.
 const MAX_MONITORS: usize = 16;
+
+/// `--dpi` (pictures of a test instance): everything is drawn for this scale instead of the
+/// monitor's. 0: the monitor's.
+static DRAW_AT: AtomicU32 = AtomicU32::new(0);
+
+/// Main thread, before the first window.
+pub fn draw_at(dpi: u32) {
+    DRAW_AT.store(dpi.clamp(96, 960), Ordering::Relaxed);
+}
+
+fn drawn_at(monitors: u32) -> u32 {
+    match DRAW_AT.load(Ordering::Relaxed) {
+        0 => monitors,
+        forced => forced,
+    }
+}
 
 /// Which monitor hosts the island (settings.json `monitor`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -179,6 +197,7 @@ pub fn work_layout(pick: MonitorPick) -> Layout {
     if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err() {
         dx = 96;
     }
+    let dx = drawn_at(dx);
     Layout {
         x: rc.left,
         y: rc.top,
@@ -212,6 +231,7 @@ pub fn monitor_layout(pick: MonitorPick) -> Layout {
     if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err() {
         dx = 96;
     }
+    let dx = drawn_at(dx);
     Layout {
         x: rc.left,
         y: rc.top,
@@ -245,6 +265,7 @@ pub fn current_layout(pick: MonitorPick, offset_x_dip: f32) -> Layout {
     if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) }.is_err() {
         dx = 96;
     }
+    let dx = drawn_at(dx);
     place(rc, dx, offset_x_dip)
 }
 

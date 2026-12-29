@@ -310,6 +310,7 @@ impl App {
             )))
         {
             if let Some(w) = w {
+                let on = on && !crate::platform::wgc::filmed();
                 if let Err(e) = window::set_capture_excluded(w, on) {
                     log!("capture: display affinity refused {:?}", e.code());
                 }

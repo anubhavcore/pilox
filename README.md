@@ -1,76 +1,75 @@
-<p align="center"><img src="assets/logo/pilox.svg" width="112" alt="Pilox's logo: a glass cat"></p>
+<p align="center"><img src="assets/logo/pilox.svg" width="104" alt="Pilox's logo: a glass cat"></p>
 
 <h1 align="center">Pilox</h1>
 
-<p align="center"><b>See what your AI is doing, and say yes or no, without leaving the app you are in.</b><br>
-A small glass island at the top of your Windows 11 screen, for Claude Code, Codex and the rest of your day.</p>
+<p align="center"><b>Your AI works. You do something else. Pilox tells you when it needs you.</b><br>
+A piece of real Liquid Glass at the top of your Windows 11 screen, for Claude Code, Codex and the rest of your day.</p>
 
-<p align="center"><a href="#install">Install</a> · <a href="#your-ai-from-any-app">How it works</a> · <a href="#private">Privacy</a> · <a href="#build-it-yourself">Build it yourself</a></p>
+<p align="center"><a href="#install">Install</a> · <a href="#your-ai-asks-you-answer">What it does</a> · <a href="#private">Privacy</a> · <a href="#build-it-yourself">Build it yourself</a></p>
 
-![Somebody plans a trip in a notes app. The island at the top shows Claude Code at work, then asks whether it may run a command. One click on Allow, it goes on, and the island says that it has finished.](docs/images/agent.gif)
+![A Windows desktop with Pilox: the island with the cat Mochi at the top, and widgets of clear glass on the left](docs/images/desktop.jpg)
+
+## Your AI asks. You answer.
 
 You give Claude Code a task and go and do something else. Ten minutes later you look back. It stopped after one minute,
 and it has been waiting for your OK ever since.
 
-Pilox ends that. Your agent works in the background, and the island tells you when it needs you.
+With Pilox, the question comes to you. You see the whole command, press Allow or Deny, and stay in the app you are in.
 
-## Your AI, from any app
+![The island asks whether Claude Code may run a command, with the buttons Deny and Allow](docs/images/asks.jpg)
 
-- **It asks, you answer.** The island comes down with the whole command, and with Allow and Deny. You never look for the
-  right window.
-- **You see how far it is.** A ring fills as the agent finishes its steps. Click the island for every session: its
-  project, its step, and how long it has been at it.
-- **You know when it is done.** A short note, wherever you are. Click a session to go to its window.
-- **You see what is left.** The part of your usage limit that Claude Code or Codex has spent, and when it starts again.
+### See it work
 
-![The Agents tab: Claude Code is at step 3 of 5 in one project, Codex at step 1 of 4 in another, and a third is done](docs/images/agents.jpg)
+A ring fills as your agent finishes its steps. Mochi types along, and waves when you are needed.
 
-**To start:** install Pilox, open Settings › AI Agents and press Connect. Codex asks you to trust the connection once, with
-`/hooks`.
+![The island while an agent works: a ring for its progress, the cat Mochi at a laptop, and the time](docs/images/works.jpg)
 
-By default the island hides until something needs you. To keep the progress in view all the time, set Settings › Island ›
-Visibility to Always.
+### Every agent in one place
+
+Claude Code and Codex, side by side: which project, which step, and for how long. Click one to go to its window.
+
+![The Agents tab: Claude Code at step 3 of 5 in one project, Codex at step 1 of 4 in another, and a third one done](docs/images/agents.jpg)
+
+**To set it up,** install Pilox, open Settings › AI Agents and press Connect. Codex asks you to trust the
+connection once, with `/hooks`.
 
 **You stay in charge.** A command is always shown whole, so Allow runs exactly what you see. When one is too long for the
 island, or when you do not answer within 80 seconds, the agent asks in its own window as it always did. Pilox never
 stores your prompts or your code.
 
-## And the rest of your day
+By default the island hides until something needs you. To keep it in view, set Settings › Island › Visibility to Always.
 
-![A desktop with Pilox: the island at the top with the cat Mochi, and glass widgets for the clock, the song, the calendar and the sound](docs/images/glass.jpg)
+## Real Liquid Glass
 
-| Music | Controls | Focus |
+This is not a blur. Pilox bends what lies behind it the way a slab of glass does: straight through the middle, curved at
+the edge, with a trace of colour where the light splits. It moves with whatever moves behind it. These
+pictures are of the running program, not drawings of it.
+
+| Music | Controls |
+|---|---|
+| ![The Music tab](docs/images/music.jpg) | ![The Controls tab](docs/images/controls.jpg) |
+| **Focus** | **Today** |
+| ![The Focus tab](docs/images/focus.jpg) | ![The Widgets tab: the date, reminders and what the PC is doing](docs/images/today.jpg) |
+
+There is more behind the other tabs: clipboard history, a shelf for files, reminders in plain words (`in 20m`, `tomorrow
+9:00 call Sam`), screenshots, a colour picker and screen recording. The island also has nine other themes.
+
+## Your desktop, dressed up
+
+Eleven widgets in clear glass, black, white or pink. They snap to a grid, so they always line up.
+
+| Clear glass | Black | White and pink |
 |---|---|---|
-| ![The Music tab](docs/images/music.jpg) | ![The Controls tab](docs/images/controls.jpg) | ![The Focus tab](docs/images/focus.jpg) |
+| ![Widgets of clear glass](docs/images/widgets-glass.jpg) | ![Black widgets](docs/images/widgets-black.jpg) | ![White and pink widgets](docs/images/widgets-light.jpg) |
 
-- **Music** from any app, with lyrics if you want them.
-- **Reminders in plain words:** `in 20m`, `at 5pm`, `tomorrow 9:00 call Sam`.
-- **Clipboard history** and **a shelf for files:** drop them in, drag them out later.
-- **Quick controls:** volume, brightness, Wi-Fi, Bluetooth, power mode, microphone.
-- **Screen tools:** screenshot, region snip, colour picker and screen recording.
-- **Eleven desktop widgets,** from the clock and the weather to system stats.
-- **A dock** in place of the Windows taskbar, and picture or video wallpapers. Both are off until you choose them.
-- **Mochi,** the cat in the island. Mochi types while your agent works, waves when it needs you, and falls asleep when you
-  leave. You can switch Mochi off.
+If you like, Pilox also gives you a glass dock in place of the Windows taskbar, and picture or video wallpapers.
 
-### Your phone is the remote
+## Your phone is the remote
 
-Trackpad, keyboard, live screen, sound, files and apps, in your phone's browser. There is no app to install.
+Trackpad, keyboard, live screen, sound, files and apps, in your phone's browser. There is no app to install, and the
+connection is encrypted.
 
 ![The remote on a phone: music and volume, the trackpad, and sending text and files](docs/images/phone.jpg)
-
-### Make it yours
-
-Widgets come in clear glass, black, white and pink, and snap to a grid so that they always line up. The island has ten
-themes.
-
-| Black | White and pink |
-|---|---|
-| ![Black widgets](docs/images/widgets-dark.jpg) | ![White and pink widgets](docs/images/widgets-light.jpg) |
-
-| Tide | Dusk | Black |
-|---|---|---|
-| ![The theme Tide](docs/images/theme-tide.jpg) | ![The theme Dusk](docs/images/theme-dusk.jpg) | ![The theme Black](docs/images/theme-black.jpg) |
 
 ## Install
 
@@ -103,8 +102,6 @@ If your keyboard types a character with one of these, Pilox adds Shift or the Wi
 keys in use, and you can switch them all off there.
 
 Everything else is behind the gear in the island, or a right-click on the tray icon.
-
-![The Settings window](docs/images/settings.jpg)
 
 ## Light
 
@@ -202,6 +199,11 @@ and keyboard alone until it is done.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | how it is built, and why |
 | [docs/UI_SPEC.md](docs/UI_SPEC.md) | every view, its sizes and its motion |
 | [docs/RULES.md](docs/RULES.md) | what every change keeps to, such as the limits for memory and processor time |
+
+## Like it?
+
+Give Pilox a star. It costs you a click, and it is how other people find it. Something broken or missing? Open an issue
+and say what you did and what you saw.
 
 ## Licence
 
