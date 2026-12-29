@@ -919,7 +919,9 @@ Esc, Back / close or a click outside closes it.
 * **Permission card:** a command is shown whole, because Allow runs all of it: beside the tool's name when it fits
   there, else in up to six rows of 17 DIP under it (`ask_view::wrap_rows`). A longer one (six rows, 300 characters)
   gets no card: the island says that the agent needs an approval, and the agent's own prompt asks. A file outside
-  the project shows from its root; a tool whose input has no short form shows "…".
+  the project shows from its root. Any other request shows all of its fields, one to a row ("url: …"), and a
+  connector's tool its own name and "via <connector>"; what does not fit is left to the agent's own prompt too, so
+  the card never stands there without saying what it is about.
 * **Phones** (Settings › Remote, "Phones · N ›" beside the PIN): a list like Pinned apps, one row per paired phone with
   its name, "Used today" or "Last used 24/12", and Remove. New code changes the PIN and leaves the phones alone.
 * **Pairing card:** "iPhone", "iPad", "Android" or "A device", then "wants to pair", Deny and Allow, on the same card.

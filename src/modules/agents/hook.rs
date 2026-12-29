@@ -202,12 +202,13 @@ pub fn line_for(agent: &str, input: &[u8], pid: u32) -> Option<String> {
     Some(s)
 }
 
-/// Longest file path on the card (characters, the ellipsis included).
-pub const MAX_SUMMARY: usize = 48;
-/// Longest command a card is asked to show (characters): the card has six rows for it. A longer
-/// one is left to the agent's own prompt.
+/// The most a card is asked to show (characters): it has six rows for it. A longer request is
+/// left to the agent's own prompt.
 pub const MAX_COMMAND: usize = 300;
-const MAX_TOOL: usize = 32;
+/// Longest name of a tool; one that is longer still is left to the agent's own prompt too.
+const MAX_TOOL: usize = 64;
+/// Fields that say most about a request: they come first, and need no name when they are alone.
+const TELLING: [&str; 4] = ["url", "query", "path", "pattern"];
 /// The hook client waits this long for the owner's answer (Claude Code's hook timeout is 90 s,
 /// connect.rs), then prints nothing so the terminal prompt takes over.
 pub const ASK_DEADLINE_MS: u32 = 80_000;
@@ -329,10 +330,49 @@ fn command_text(command: &str) -> Option<String> {
     (text.chars().count() <= MAX_COMMAND).then_some(text)
 }
 
-/// What the card says a tool wants: its command, or the file it touches (relative to the
-/// session's folder when under it). A path that is shortened keeps an ellipsis, an input the
-/// card has no words for is an ellipsis alone, and only a tool without one shows just its name.
-/// None for a command too long to show. Pure.
+/// Every field of an input that is neither a command nor a file, one to a row ("url: ..."). A
+/// field stays on its own row, so none can pass itself off as another. None when it is too much
+/// to show. Pure.
+fn fields_text(input: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    let said = |v: &Value| match v {
+        Value::String(s) => one_line(s),
+        v => one_line(&v.to_string()),
+    };
+    let Value::Object(fields) = input else {
+        return command_text(&said(input));
+    };
+    let telling = |k: &str| TELLING.iter().position(|t| *t == k);
+    let mut keys: Vec<&String> = fields.keys().collect();
+    keys.sort_by_key(|k| telling(k).unwrap_or(TELLING.len()));
+    let rows: Vec<String> = keys
+        .iter()
+        .map(|k| match said(&fields[*k]) {
+            v if keys.len() == 1 && telling(k).is_some() => v,
+            v => format!("{}: {v}", one_line(k)),
+        })
+        .collect();
+    command_text(&rows.join("\n"))
+}
+
+/// A tool's name for the card, and whose tool it is: a connector's is called
+/// `mcp__<connector>__<tool>`. Pure.
+fn tool_names(name: &str) -> (String, Option<String>) {
+    let name = one_line(name);
+    let parts = name
+        .strip_prefix("mcp__")
+        .and_then(|rest| rest.split_once("__"));
+    match parts {
+        Some((from, tool)) if !from.is_empty() && !tool.is_empty() => {
+            (tool.to_owned(), Some(from.to_owned()))
+        }
+        _ => (name, None),
+    }
+}
+
+/// What the card says a tool wants: its command, the file it touches (relative to the session's
+/// folder when under it), or else all of its fields. Only a tool without an input shows just
+/// its name. None for more than a card can show. Pure.
 pub fn summary_of(input: Option<&serde_json::Value>, cwd: &str) -> Option<String> {
     use serde_json::Value;
     let Some(input) = input else {
@@ -351,10 +391,12 @@ pub fn summary_of(input: Option<&serde_json::Value>, cwd: &str) -> Option<String
         .iter()
         .find_map(|k| input.get(k)?.as_str());
     if let Some(p) = file {
-        return Some(cap_ellipsis(&path_summary(p, cwd), MAX_SUMMARY));
+        return command_text(&path_summary(p, cwd));
     }
-    let nothing = input.is_null() || input.as_object().is_some_and(|m| m.is_empty());
-    Some(if nothing { "" } else { "\u{2026}" }.to_owned())
+    if input.is_null() {
+        return Some(String::new());
+    }
+    fields_text(input)
 }
 
 fn parse_ask_input(input: &[u8]) -> Option<ClaudeAsk> {
@@ -389,12 +431,19 @@ pub fn needs_line_for(agent: &str, input: &[u8], pid: u32) -> Option<String> {
 }
 
 /// The ask-pipe line for a PermissionRequest hook input (with its newline); None for anything
-/// else, and when the card could not show all of the command. Pure.
+/// else, and when the card could not show all of the request. Pure.
 pub fn ask_line_for(agent: &str, input: &[u8], pid: u32) -> Option<String> {
     let h = parse_ask_input(input)?;
-    let tool = cap_ellipsis(h.tool_name.as_deref().unwrap_or(""), MAX_TOOL);
+    let (tool, from) = tool_names(h.tool_name.as_deref().unwrap_or(""));
+    if tool.chars().count() > MAX_TOOL {
+        return None;
+    }
     let cwd = h.cwd.unwrap_or_default();
-    let summary = summary_of(h.tool_input.as_ref(), &cwd)?;
+    let mut summary = summary_of(h.tool_input.as_ref(), &cwd)?;
+    if let Some(from) = from {
+        // First, where nothing in the request can stand before it.
+        summary = command_text(&format!("via {from}\n{summary}"))?;
+    }
     let ask = AskLine {
         line: Line {
             agent: cap(agent, MAX_AGENT),
@@ -696,19 +745,79 @@ mod tests {
         );
         assert_eq!(ps.summary, "Remove-Item x\nRemove-Item y");
         let mcp = asked("mcp__box__exec", r#"{"command":["bash","-lc","rm x"]}"#);
-        assert_eq!(mcp.summary, "bash -lc rm x");
-        // An input the card cannot put in words is not nothing.
+        assert_eq!(mcp.summary, "via box\nbash -lc rm x");
+    }
+
+    #[test]
+    fn a_card_never_hides_what_a_request_is_about() {
+        let of = |tool: &str, input: &str| {
+            let a = asked(tool, input);
+            (a.tool, a.summary)
+        };
+        let said = |tool: &str, summary: &str| (tool.to_owned(), summary.to_owned());
+        // A well-known field that stands alone needs no name.
         assert_eq!(
-            asked("mcp__db__drop", r#"{"table":"users"}"#).summary,
-            "\u{2026}"
+            of("WebSearch", r#"{"query":"rust  hyper\nclient"}"#),
+            said("WebSearch", "rust hyper client")
         );
-        assert_eq!(asked("mcp__db__list", "{}").summary, "");
-        // A name too long for the card is cut in the open.
-        let name = "mcp__a_rather_long_server_name__delete_everything";
-        let t = asked(name, "{}").tool;
-        assert!(
-            t.ends_with('\u{2026}') && t.chars().count() == MAX_TOOL,
-            "{t}"
+        // Every field, one to a row, the address first.
+        assert_eq!(
+            of(
+                "WebFetch",
+                r#"{"prompt":"What is new?","url":"https://example.com/a"}"#
+            ),
+            said(
+                "WebFetch",
+                "url: https://example.com/a\nprompt: What is new?"
+            )
+        );
+        // A connector's tool by its own name, and whose it is.
+        assert_eq!(
+            of(
+                "mcp__db__drop",
+                r#"{"table":"users","force":true,"keep":["a",1],"why":null}"#
+            ),
+            said(
+                "drop",
+                "via db\ntable: users\nforce: true\nkeep: [\"a\",1]\nwhy: null"
+            )
+        );
+        assert_eq!(of("mcp__db__list", "{}"), said("list", "via db"));
+        assert_eq!(of("Plan", "{}"), said("Plan", ""));
+        // A field cannot pass itself off as another one.
+        assert_eq!(
+            of(
+                "mcp__db__drop",
+                r#"{"table":"a\nvia: nobody\r\nforce: false"}"#
+            )
+            .1,
+            "via db\ntable: a via: nobody force: false"
+        );
+        // Too much to show, or a name that is: the agent's own prompt asks.
+        let left = |tool: &str, input: serde_json::Value| {
+            let j = claude(
+                "PermissionRequest",
+                &format!(r#","tool_name":"{tool}","tool_input":{input}"#),
+            );
+            is_permission_request(&j) && ask_line_for("claude", &j, 1).is_none()
+        };
+        let long = "x".repeat(MAX_COMMAND);
+        assert!(left("mcp__mail__send", serde_json::json!({ "body": long })));
+        assert!(left(&"t".repeat(MAX_TOOL + 1), serde_json::json!({})));
+        let name = "delete_everything_in_the_whole_account_of_somebody";
+        assert_eq!(
+            of(&format!("mcp__a_rather_long_server_name__{name}"), "{}"),
+            said(name, "via a_rather_long_server_name")
+        );
+        // Not even a long path loses its end.
+        let path = "packages/app/src/components/checkout/summary/CartSummary.tsx";
+        assert_eq!(
+            of(
+                "Edit",
+                &format!(r#"{{"file_path":"C:/code/pilox/{path}"}}"#)
+            )
+            .1,
+            path
         );
     }
 
@@ -854,7 +963,7 @@ mod tests {
         let o = a("WebFetch", r#"{"url":"https://example.com/secret"}"#);
         assert_eq!(
             (o.tool.as_str(), o.summary.as_str()),
-            ("WebFetch", "\u{2026}")
+            ("WebFetch", "https://example.com/secret")
         );
         let mut bom = b"\xEF\xBB\xBF".to_vec();
         bom.extend(ask("Bash", r#"{"command":"ls"}"#));

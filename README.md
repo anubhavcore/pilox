@@ -33,8 +33,8 @@ Claude Code and Codex, side by side: which project, which step, and for how long
 **To set it up,** install Pilox, open Settings › AI Agents and press Connect. Codex asks you to trust the
 connection once, with `/hooks`.
 
-**You stay in charge.** A command is always shown whole, so Allow runs exactly what you see. When one is too long for the
-island, or when you do not answer within 80 seconds, the agent asks in its own window as it always did. Pilox never
+**You stay in charge.** A command is always shown whole, so Allow runs exactly what you see. Every other request says what
+it is about: the file, the web address, or what a connected tool is asked to do. When one is too long for the island, or when you do not answer within 80 seconds, the agent asks in its own window as it always did. Pilox never
 stores your prompts or your code.
 
 By default the island hides until something needs you. To keep it in view, set Settings › Island › Visibility to Always.
@@ -148,7 +148,7 @@ Wi-Fi and can change its traffic could swap that page for their own. How it work
 ### Claude Code and Codex
 
 Pilox sees them only after you press Connect. That adds an entry to their own settings, and Disconnect removes it. The
-agents then tell Pilox their state, the project's folder and, for a request, the command or the file. It all stays on
+agents then tell Pilox their state, the project's folder and, for a request, what they ask for. It all stays on
 your PC, and only programs of your own Windows account can talk to Pilox.
 
 ## Good to know

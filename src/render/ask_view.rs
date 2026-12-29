@@ -186,6 +186,15 @@ pub fn ask_hit(p: (f32, f32), body: (f32, f32), card: f32) -> Option<AskTarget> 
     })
 }
 
+/// What stands in the rows: `summary`, and before it the tool's name when that is wider than its
+/// place beside the buttons, where it is cut. Pure.
+fn rows_text(tool: &str, name: f32, summary: &str) -> String {
+    if name <= text_room() {
+        return summary.to_owned();
+    }
+    format!("{tool}\n{summary}").trim_end().to_owned()
+}
+
 /// `text` cut at the end with an ellipsis so `measure` of it is at most `max_w`. Pure.
 pub fn fit_end(text: &str, max_w: f32, measure: impl Fn(&str) -> f32) -> String {
     if measure(text) <= max_w {
@@ -335,6 +344,7 @@ impl AskCard {
         self.whole = false;
         let measure = |s: &str| shaper.measure(s, styles::SECONDARY).unwrap_or(f32::MAX);
         let name = shaper.measure(tool, styles::TITLE)?;
+        let summary = &rows_text(tool, name, summary);
         let one_line = !summary.contains('\n') && name + TEXT_GAP + measure(summary) <= text_room();
         if one_line || summary.is_empty() {
             self.show(shaper, tool, summary, ["Deny", "Allow"], scale)?;
@@ -457,6 +467,12 @@ mod tests {
     #[test]
     fn a_long_name_leaves_room_to_say_there_is_more() {
         assert_eq!(tool_room(0.0), text_room(), "no summary: all of it");
+        // A name that is cut beside the buttons stands whole in the rows.
+        let (fits, wide) = (text_room(), text_room() + 0.5);
+        assert_eq!(rows_text("list", fits, "via db"), "via db");
+        assert_eq!(rows_text("list", fits, ""), "");
+        assert_eq!(rows_text("long", wide, "via db"), "long\nvia db");
+        assert_eq!(rows_text("long", wide, ""), "long");
         for summary in [9.0, 40.0, 300.0] {
             let left = text_room() - tool_room(summary) - TEXT_GAP;
             assert!(left >= summary.min(SUMMARY_MIN) - 0.01, "{left}");
