@@ -207,6 +207,8 @@ pub fn line_for(agent: &str, input: &[u8], pid: u32) -> Option<String> {
 pub const MAX_COMMAND: usize = 300;
 /// Longest name of a tool; one that is longer still is left to the agent's own prompt too.
 const MAX_TOOL: usize = 64;
+/// The card's first row for a command that Claude Code wants to run without its sandbox.
+const OUTSIDE: &str = "Runs outside the safety sandbox";
 /// Fields that say most about a request: they come first, and need no name when they are alone.
 const TELLING: [&str; 4] = ["url", "query", "path", "pattern"];
 /// The hook client waits this long for the owner's answer (Claude Code's hook timeout is 90 s,
@@ -378,12 +380,20 @@ pub fn summary_of(input: Option<&serde_json::Value>, cwd: &str) -> Option<String
     let Some(input) = input else {
         return Some(String::new());
     };
+    // Claude Code's own mark; Codex sends none.
+    let outside = input
+        .get("dangerouslyDisableSandbox")
+        .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
+    let runs = |command: &str| match outside {
+        true => command_text(&format!("{OUTSIDE}\n{command}")),
+        false => command_text(command),
+    };
     match input.get("command") {
-        Some(Value::String(c)) => return command_text(c),
+        Some(Value::String(c)) => return runs(c),
         // A program and its arguments.
         Some(Value::Array(a)) => {
             let words: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
-            return command_text(&words.join(" "));
+            return runs(&words.join(" "));
         }
         _ => {}
     }
@@ -746,6 +756,27 @@ mod tests {
         assert_eq!(ps.summary, "Remove-Item x\nRemove-Item y");
         let mcp = asked("mcp__box__exec", r#"{"command":["bash","-lc","rm x"]}"#);
         assert_eq!(mcp.summary, "via box\nbash -lc rm x");
+    }
+
+    #[test]
+    fn a_card_says_when_a_command_leaves_the_sandbox() {
+        let of = |flag: &str| {
+            let input = format!(r#"{{"command":"npm test","description":"d"{flag}}}"#);
+            asked("Bash", &input).summary
+        };
+        assert_eq!(of(""), "npm test");
+        assert_eq!(of(r#","dangerouslyDisableSandbox":false"#), "npm test");
+        assert_eq!(of(r#","dangerouslyDisableSandbox":null"#), "npm test");
+        let outside = format!("{OUTSIDE}\nnpm test");
+        assert_eq!(of(r#","dangerouslyDisableSandbox":true"#), outside);
+        // Said another way it still counts.
+        assert_eq!(of(r#","dangerouslyDisableSandbox":"true""#), outside);
+        // Never at the price of the command: both or no card.
+        let j = serde_json::json!({
+            "command": "x".repeat(MAX_COMMAND),
+            "dangerouslyDisableSandbox": true
+        });
+        assert_eq!(summary_of(Some(&j), ""), None);
     }
 
     #[test]

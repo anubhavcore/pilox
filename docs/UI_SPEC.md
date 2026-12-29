@@ -921,7 +921,8 @@ Esc, Back / close or a click outside closes it.
   gets no card: the island says that the agent needs an approval, and the agent's own prompt asks. A file outside
   the project shows from its root. Any other request shows all of its fields, one to a row ("url: …"), and a
   connector's tool its own name and "via <connector>"; what does not fit is left to the agent's own prompt too, so
-  the card never stands there without saying what it is about.
+  the card never stands there without saying what it is about. A command that Claude Code wants to run without its
+  sandbox (`dangerouslyDisableSandbox`) has "Runs outside the safety sandbox" as its first row.
 * **Phones** (Settings › Remote, "Phones · N ›" beside the PIN): a list like Pinned apps, one row per paired phone with
   its name, "Used today" or "Last used 24/12", and Remove. New code changes the PIN and leaves the phones alone.
 * **Pairing card:** "iPhone", "iPad", "Android" or "A device", then "wants to pair", Deny and Allow, on the same card.

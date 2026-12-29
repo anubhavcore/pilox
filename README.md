@@ -34,8 +34,11 @@ Claude Code and Codex, side by side: which project, which step, and for how long
 connection once, with `/hooks`.
 
 **You stay in charge.** A command is always shown whole, so Allow runs exactly what you see. Every other request says what
-it is about: the file, the web address, or what a connected tool is asked to do. When one is too long for the island, or when you do not answer within 80 seconds, the agent asks in its own window as it always did. Pilox never
-stores your prompts or your code.
+it is about: the file, the web address, or what a connected tool is asked to do. If Claude Code wants to leave its safety
+sandbox, the island says that first.
+
+When a request is too long for the island, or when you do not answer within 80 seconds, the agent asks in its own window
+as it always did. Pilox never stores your prompts or your code.
 
 By default the island hides until something needs you. To keep it in view, set Settings › Island › Visibility to Always.
 
