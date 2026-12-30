@@ -125,6 +125,7 @@ Measure-Step 'pairing (the card that asks about a new phone)' @() 'pairing.ps1'
 Measure-Step 'agents -Ask (permission card, false pipe server, long command)' @('-Ask') 'agents.ps1'
 Measure-Step 'agents (Phase 8 G2 G5: pipe at idle, hook round trip)' @() 'agents.ps1'
 Measure-Step 'taskbar (Phase 8 G6: the owner taskbar state restored exactly)' @() 'taskbar.ps1'
+Measure-Step 'dockpanels (1.0.0 bugs: clock over windows, hidden icons with Start, panels that stayed)' @() 'dockpanels.ps1'
 Step 'setup (install, update, remove, as a test instance)' { Invoke-Check 'setup.ps1' }
 Measure-Step 'wallpaper (a video behind the icons, a picture and back)' @() 'wallpaper.ps1'
 Measure-Step 'fix (Phase 9.1: the hang path, field reopen, network read, loopback Deck)' @() 'fix.ps1'

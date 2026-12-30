@@ -213,6 +213,8 @@ pub enum P8Job {
         msg: u32,
         edge: DockEdge,
     },
+    /// Open quick settings or the notifications, or close them when they are open.
+    DockFlyout(crate::modules::taskbar::Flyout),
     /// Open (or close) Windows' popup with the hidden tray icons, its bottom centre here,
     /// screen px.
     DockPopup((i32, i32)),
@@ -1226,6 +1228,7 @@ fn p8_job(
                 t.elapsed().as_millis()
             );
         }
+        P8Job::DockFlyout(which) => platform::appbar::toggle_flyout(which),
         P8Job::DockPopup(at) => {
             let t = std::time::Instant::now();
             let ok = platform::tray_popup::toggle(at);

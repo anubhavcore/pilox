@@ -407,6 +407,34 @@ pub fn holds_dock(class: &str) -> bool {
     )
 }
 
+/// A panel of the shell that a dock button opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flyout {
+    Quick,
+    Notifications,
+}
+
+impl Flyout {
+    pub fn class(self) -> &'static str {
+        match self {
+            Flyout::Quick => "ControlCenterWindow",
+            Flyout::Notifications => "Windows.UI.Core.CoreWindow",
+        }
+    }
+
+    /// Whether a window of `class()` that shows is this panel. `program`: its program's name;
+    /// `height` of it and of its monitor, px. The notifications share their class with Start and
+    /// with Store apps, and their program shows the small notices at the edge too. Pure.
+    pub fn is(self, program: &str, height: i32, monitor: i32) -> bool {
+        match self {
+            Flyout::Quick => true,
+            Flyout::Notifications => {
+                program.eq_ignore_ascii_case("ShellExperienceHost") && height * 4 > monitor * 3
+            }
+        }
+    }
+}
+
 /// How far a window may reach into the dock before the dock goes, DIP: a window's rectangle has an
 /// invisible border of up to 8 DIP.
 const NEEDS_ROOM: f32 = 9.0;
@@ -484,6 +512,19 @@ impl Module for TaskbarModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_notifications_are_told_from_a_notice_and_from_start() {
+        let notes = Flyout::Notifications;
+        // As read on 26340.
+        assert!(notes.is("ShellExperienceHost", 1008, 1080));
+        assert!(!notes.is("ShellExperienceHost", 400, 1080), "a notice");
+        assert!(!notes.is("ShellExperienceHost", 1, 1080));
+        for other in ["StartMenuExperienceHost", "SearchHost", "Game", ""] {
+            assert!(!notes.is(other, 1080, 1080), "{other}");
+        }
+        assert!(Flyout::Quick.is("ShellHost", 600, 1080));
+    }
 
     #[test]
     fn a_window_needs_the_docks_place_only_when_it_reaches_in() {

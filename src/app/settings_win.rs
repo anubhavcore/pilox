@@ -475,6 +475,8 @@ impl App {
         if let Some(sw) = &self.settings_win {
             window::focus_settings(&sw.window);
         }
+        // Windows may keep the desktop in front.
+        self.on_desktop_timer();
         log!("settings: window opened");
     }
 

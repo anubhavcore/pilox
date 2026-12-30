@@ -23,7 +23,7 @@ use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_QUIET_TIME};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SystemParametersInfoW, DEVICE_NOTIFY_WINDOW_HANDLE, EVENT_SYSTEM_FOREGROUND,
     SM_REMOTESESSION, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINEVENT_OUTOFCONTEXT,
 };
 
 use super::window::{post_message, Window};
@@ -332,7 +332,8 @@ unsafe extern "system" fn on_foreground(
 pub struct ForegroundHook(HWINEVENTHOOK);
 
 impl ForegroundHook {
-    /// `msg` is posted to `window` whenever another application becomes foreground.
+    /// `msg` is posted to `window` whenever another window becomes foreground. Pilox's own doing
+    /// is not left out: Windows counts an app that a click on the dock brought forward as that.
     pub fn install(window: &Window, msg: u32) -> Option<Self> {
         FOREGROUND_TARGET.store(window.raw(), Ordering::Release);
         FOREGROUND_MSG.store(msg as isize, Ordering::Release);
@@ -346,7 +347,7 @@ impl ForegroundHook {
                 Some(on_foreground),
                 0,
                 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                WINEVENT_OUTOFCONTEXT,
             )
         };
         if h.is_invalid() {

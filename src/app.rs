@@ -411,6 +411,7 @@ impl Demo {
                     Scenario::Taskbar => Some(&demo8::DEMO_TASKBAR_STEPS),
                     Scenario::WidgetGlass => Some(&demo8::DEMO_WIDGET_GLASS_STEPS),
                     Scenario::DockMenu => Some(&demo8::DEMO_DOCK_MENU_STEPS),
+                    Scenario::DockPanels => Some(&demo8::DEMO_DOCK_PANEL_STEPS),
                     Scenario::Wallpaper => Some(&demo8::DEMO_WALLPAPER_STEPS),
                     Scenario::Permission => Some(&demo8::DEMO_PERMISSION_STEPS),
                     Scenario::Fix => Some(&demo8::DEMO_FIX_STEPS),
@@ -464,6 +465,7 @@ impl Demo {
                             | Scenario::Agents
                             | Scenario::Taskbar
                             | Scenario::DockMenu
+                            | Scenario::DockPanels
                             | Scenario::WidgetGlass
                             | Scenario::Wallpaper
                             | Scenario::Permission
@@ -2177,6 +2179,8 @@ impl App {
                     return Reply::TrayMenu(Box::new(self.menu_model()));
                 }
             }
+            // The island, the dock and Pilox's menus lie over whatever is in front.
+            WM_APP_TOPMOST if window::own_overlay(window::foreground()) => {}
             WM_APP_TOPMOST => {
                 if self.shown && self.state != IslandState::Hidden {
                     window::reassert_topmost(&self.surface, &self.proxy);
@@ -2338,6 +2342,7 @@ impl App {
                     bento::TIMER_BENTO_SHEET => self.on_bento_sheet_timer(),
                     bento::TIMER_BENTO_SECOND => self.on_bento_second(),
                     game::TIMER_SETTLE => self.on_settle_timer(),
+                    game::TIMER_DESKTOP => self.on_desktop_timer(),
                     web::TIMER_WEB_REAP => self.on_web_reap_timer(),
                     creator::TIMER_OBS_RETRY => self.on_obs_retry_timer(),
                     creator::TIMER_REC => self.on_rec_timer(),

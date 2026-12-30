@@ -95,6 +95,9 @@ pub enum Scenario {
     Taskbar,
     /// The dock's name label and its menu (scripts\taskbar.ps1 -Menu).
     DockMenu,
+    /// Start, the hidden icons, quick settings and notifications from the dock, and what the
+    /// desktop clock does when Pilox brings a window forward (scripts\dockpanels.ps1).
+    DockPanels,
     /// The Clear widgets' glass on and off (scripts\widgetglass.ps1).
     WidgetGlass,
     /// `--wallpaper <file>` on, then the owner's own back.
@@ -244,6 +247,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Options {
                     Some("agents") => Scenario::Agents,
                     Some("taskbar") => Scenario::Taskbar,
                     Some("dockmenu") => Scenario::DockMenu,
+                    Some("dockpanels") => Scenario::DockPanels,
                     Some("widgetglass") => Scenario::WidgetGlass,
                     Some("wallpaper") => Scenario::Wallpaper,
                     Some("permission") => Scenario::Permission,

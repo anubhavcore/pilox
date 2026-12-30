@@ -58,6 +58,9 @@ pub const STEP_DOCK_MENU_END: u8 = 57;
 pub const STEP_GLASS_DARK: u8 = 58;
 pub const STEP_GLASS_CLEAR: u8 = 59;
 pub const STEP_GLASS_DRAG: u8 = 74;
+pub const STEP_DOCK_START: u8 = 76;
+pub const STEP_DOCK_QUICK: u8 = 77;
+pub const STEP_DOCK_CLOCK: u8 = 78;
 pub const STEP_ASK_FAKE: u8 = 50;
 pub const STEP_ASK_ALLOW: u8 = 51;
 pub const STEP_ASK_DENY: u8 = 52;
@@ -134,6 +137,9 @@ impl App {
             STEP_DOCK_HOVER => self.demo_dock(false),
             STEP_DOCK_TRAY => self.dock_click(crate::render::taskbar_view::DockTarget::Tray),
             STEP_DOCK_APP => self.demo_dock(true),
+            STEP_DOCK_START => self.dock_click(crate::render::taskbar_view::DockTarget::Start),
+            STEP_DOCK_QUICK => self.dock_click(crate::render::taskbar_view::DockTarget::Quick),
+            STEP_DOCK_CLOCK => self.dock_click(crate::render::taskbar_view::DockTarget::Clock),
             STEP_GLASS_DARK => self.demo_plate(Plate::Dark),
             STEP_GLASS_CLEAR => self.demo_plate(Plate::Clear),
             STEP_GLASS_DRAG => self.demo_glass_drag(),
@@ -301,6 +307,21 @@ pub const DEMO_DOCK_MENU_STEPS: [(u64, u8); 4] = [
     (6_000, STEP_DOCK_HOVER),
     (7_500, STEP_DOCK_MENU),
     (9_500, STEP_DOCK_MENU_END),
+];
+/// `--demo --scenario dockpanels` (scripts\dockpanels.ps1), what users of 1.0.0 did: the hidden
+/// icons asked for while Start is open, then every panel clicked twice; the last app of the dock
+/// and Pilox's Settings brought to the front from the desktop.
+pub const DEMO_DOCK_PANEL_STEPS: [(u64, u8); 10] = [
+    (7_000, STEP_NOTCH_ON),
+    (8_500, STEP_DOCK_START),
+    (10_000, STEP_DOCK_TRAY),
+    (11_700, STEP_DOCK_TRAY),
+    (12_800, STEP_DOCK_QUICK),
+    (14_000, STEP_DOCK_QUICK),
+    (15_200, STEP_DOCK_CLOCK),
+    (16_400, STEP_DOCK_CLOCK),
+    (19_000, STEP_DOCK_APP),
+    (23_000, STEP_SETTINGS_REMOTE),
 ];
 /// `--demo --scenario fix` (Phase 9.1): the owner's 12:34 hang path (since Step 5b in the
 /// Settings window: Panels, the weather field focused, then focused again while focused, as

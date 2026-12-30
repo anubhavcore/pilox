@@ -24,10 +24,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, SetWindowPos, ASFW_ANY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
 };
 
+use super::appbar;
 use crate::log;
 
 /// The popup has to be there this soon after the press.
 const APPEARS: Duration = Duration::from_millis(900);
+/// The tray's buttons are back this soon after Start closed (21 to 34 ms, measured on 26340), and
+/// Start is open this soon after it was asked for.
+const BUTTONS_BACK: Duration = Duration::from_millis(400);
 /// Explorer lays the popup out once more while it opens: its place is kept for this long.
 const SETTLES: Duration = Duration::from_millis(350);
 const STEP: Duration = Duration::from_millis(8);
@@ -127,6 +131,42 @@ unsafe extern "system" fn find_bridge(h: HWND, out: LPARAM) -> BOOL {
     false.into()
 }
 
+/// The part of the taskbar that holds the tray's buttons.
+fn bridge() -> Option<HWND> {
+    let mut bridge = HWND::default();
+    // SAFETY: a lookup by a static class name; the callback writes into `bridge`, which outlives
+    // the enumeration.
+    unsafe {
+        let bar = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let _ = EnumChildWindows(
+            Some(bar),
+            Some(find_bridge),
+            LPARAM(&mut bridge as *mut HWND as isize),
+        );
+    }
+    (!bridge.is_invalid()).then_some(bridge)
+}
+
+/// While Start is open explorer keeps the taskbar in a band above all windows, and there nobody
+/// else sees its buttons (measured on 26340). Start closes first, then, as it does for a click on
+/// the Windows taskbar's own arrow; only its own command puts the taskbar back every time (after a
+/// WM_CLOSE it stayed up in three of four). A taskbar that was left up without Start comes down
+/// the same way, once Start has opened and closed again.
+fn reach_buttons() {
+    // Closed; or opened and closed; or, from search, over to Start and closed.
+    for _ in 0..3 {
+        if bridge().is_some() {
+            return;
+        }
+        appbar::open_start();
+        log!("tray: no buttons, Start toggled");
+        let t = Instant::now();
+        while bridge().is_none() && t.elapsed() < BUTTONS_BACK {
+            std::thread::sleep(STEP);
+        }
+    }
+}
+
 /// The tray's buttons as they are now, and explorer's own objects for them.
 struct Tray {
     elements: IUIAutomationElementArray,
@@ -135,19 +175,9 @@ struct Tray {
 
 fn read() -> Result<Tray> {
     let missing = || windows::core::Error::from(windows::Win32::Foundation::E_POINTER);
-    // SAFETY: COM is initialised on T2 (MTA); every interface is released by its owner; the
-    // callback writes into `bridge`, which outlives the enumeration.
+    let bridge = bridge().ok_or_else(missing)?;
+    // SAFETY: COM is initialised on T2 (MTA); every interface is released by its owner.
     unsafe {
-        let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
-        let mut bridge = HWND::default();
-        let _ = EnumChildWindows(
-            Some(bar),
-            Some(find_bridge),
-            LPARAM(&mut bridge as *mut HWND as isize),
-        );
-        if bridge.is_invalid() {
-            return Err(missing());
-        }
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let id = VARIANT::from("SystemTrayIcon");
         let which = uia.CreatePropertyCondition(UIA_AutomationIdPropertyId, &id)?;
@@ -209,6 +239,9 @@ fn press(open: bool) -> Result<bool> {
 /// when it did not come: the caller lends the whole taskbar instead.
 pub fn toggle(at: (i32, i32)) -> bool {
     let was = popup().is_some();
+    if !was {
+        reach_buttons();
+    }
     match press(was) {
         Ok(true) => {}
         Ok(false) => return false,

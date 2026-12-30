@@ -973,7 +973,10 @@ desktop layer window (render/widget_layer.rs), each placed, sized and styled on 
 clock's edit mode, menu and debounced save); a widget is a `TextClock` look plus its kind. The
 photo frame uses the Warm WARP device of the artwork. With nothing pinned and no clock the
 layer window is hidden and its target released. While "show desktop" (Win+D) puts the shell's
-desktop in front, the layer is raised just above it. Otherwise the layer (and its hit window)
+desktop in front, the layer is raised just above it: into the topmost band, so only while no app's
+window shows over it (`app_over_desktop`). A click on the wallpaper beside a window puts the desktop in
+front as well, and the clock stays under that window. The windows go away after the foreground event:
+one look more, 0.5 s later. Otherwise the layer (and its hit window)
 sit directly above the shell's desktop host (the top-level window owning `SHELLDLL_DefView`,
 `Progman` on 24H2+), never HWND_BOTTOM, and a WM_WINDOWPOSCHANGING filter redirects anyone
 else's HWND_BOTTOM to that slot (Step 7c-fix).
@@ -1047,9 +1050,15 @@ AppUserModelID; icons from the shell in the helper process. Its glass is a lens 
 (`app/glass.rs`), so the dock's window stays out of screenshots while it shows.
 Start is `SC_TASKLIST` to the taskbar's window, search a shell folder, quick settings and
 notifications `ms-actioncenter:`; all work while the Windows taskbar is hidden (tried on 26340).
+`ms-actioncenter:` only ever opens, and the dock takes no focus that would close a panel, so a second
+click closes the panel that shows with `WM_CLOSE` (`toggle_flyout`). Quick settings may show without the
+focus: what shows counts, not what is in front.
 Hidden icons (`platform/tray_popup.rs`): there is no API to read them, but the taskbar's own arrow is a
 button to UI Automation and works while the bar is hidden. T2 presses it and puts Windows' popup over
 the dock's arrow (below: how it is found); when no popup comes the whole Windows taskbar is lent.
+While Start is open explorer keeps its bar in a higher window band, where nobody else sees its buttons:
+Start is closed first, with `SC_TASKLIST` (`reach_buttons`). After a `WM_CLOSE` to Start the bar stayed
+up there in three of four tries, and then the same command, twice, brings it down.
 A place in the work area would cost more: changing it stops the whole desktop, the mouse too, for 0.45 s
 and the first time for 1.5 s, by `ABM_SETPOS` and `SPI_SETWORKAREA` alike (measured with a separate
 program on the owner's PC).
@@ -1058,8 +1067,7 @@ Pins: Windows has no API to pin an app, so the dock keeps two lists of its own (
 made dark for the dock through uxtheme's ordinals 135 and 136. "Close" posts `WM_CLOSE`, so an app may
 still ask to save. Auto-hide (`dock_autohide`, off by default): the content slides past the edge and
 the window's region shrinks to a 2 DIP line, whose first pointer message brings the dock back. Two one-shot timers, no polling; the glass goes 2.5 s after the dock.
-The foreground hook skips changes Pilox itself makes: the app list's
-refresh checks for them. Main monitor only (the island's).
+Main monitor only (the island's).
 
 *It always comes back* (round 6, `platform/guard.rs`): while the dock is on, a second small process
 (`pilox.exe --guard <pid> <folder>`: no window, no COM) waits for Pilox to end. If the restore file is still

@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_USE_HOSTBACKDROPBRUSH,
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DWM_WINDOW_CORNER_PREFERENCE,
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_COLOR_NONE, DWMWA_USE_HOSTBACKDROPBRUSH, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Graphics::Gdi::{
@@ -23,19 +23,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
     DispatchMessageW, EndDeferWindowPos, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowThreadProcessId, IsIconic, KillTimer, LoadCursorW, PeekMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE,
-    GW_HWNDNEXT, GW_HWNDPREV, HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP,
-    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_ARROW, LWA_ALPHA, MSG, PM_REMOVE, SET_WINDOW_POS_FLAGS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_COMMAND, WM_NCHITTEST, WM_SETICON, WM_WINDOWPOSCHANGING,
-    WNDCLASSEXW, WNDCLASS_STYLES, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, KillTimer,
+    LoadCursorW, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER,
+    HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, LWA_ALPHA, MSG, PM_REMOVE, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOWPOS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_COMMAND, WM_NCHITTEST, WM_SETICON, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WNDCLASS_STYLES,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
 };
 
 use super::monitor::Layout;
@@ -761,6 +761,74 @@ fn desktop_host() -> Option<HWND> {
         }
     }
     None
+}
+
+/// Whether an app's window (or Pilox's Settings) shows over `area`, above the desktop host: what
+/// a layer in the topmost band would cover. Reads the z-order only.
+pub fn app_over_desktop(area: &Layout) -> bool {
+    /// More windows than stand between any desktop and the top; the walk ends at the top anyway.
+    const MAX_WALK: usize = 1024;
+    let Some(host) = desktop_host() else {
+        return false;
+    };
+    // SAFETY: GetWindow reads the z-order of live windows only.
+    let up = |h: HWND| unsafe { GetWindow(h, GW_HWNDPREV) }.ok();
+    std::iter::successors(up(host), |&h| up(h))
+        .take(MAX_WALK)
+        .any(|h| {
+            // SAFETY: plain queries on a window from the walk (one that is gone fails them) into
+            // locals of the advertised sizes.
+            unsafe {
+                if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+                    return false;
+                }
+                let mut r = RECT::default();
+                if GetWindowRect(h, &mut r).is_err() || !overlaps(&r, area) {
+                    return false;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == GetCurrentProcessId() {
+                    return class_is(h, SETTINGS_CLASS);
+                }
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(
+                    h,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    size_of::<u32>() as u32,
+                );
+                let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+                crate::modules::taskbar::is_app_window(
+                    true,
+                    cloaked != 0,
+                    ex & WS_EX_TOOLWINDOW.0 != 0,
+                    GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()),
+                    ex & WS_EX_APPWINDOW.0 != 0,
+                    GetWindowTextLengthW(h).max(0) as usize,
+                )
+            }
+        })
+}
+
+/// Pure.
+fn overlaps(r: &RECT, area: &Layout) -> bool {
+    r.left < area.x + area.width
+        && r.right > area.x
+        && r.top < area.y + area.height
+        && r.bottom > area.y
+}
+
+/// Whether `hwnd` is one of Pilox's windows that lie over the others (all but Settings, which is
+/// a window like any app's).
+pub fn own_overlay(hwnd: isize) -> bool {
+    let h = HWND(hwnd as *mut core::ffi::c_void);
+    let mut pid = 0u32;
+    // SAFETY: a query on any window handle (a null or stale one leaves 0) into a local.
+    unsafe {
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        pid == GetCurrentProcessId() && !class_is(h, SETTINGS_CLASS)
+    }
 }
 
 /// The shell's desktop window (wallpaper and icons, on every monitor) and its rectangle.

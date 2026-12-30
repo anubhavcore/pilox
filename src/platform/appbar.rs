@@ -8,22 +8,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{w, BOOL, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::Shell::{
     SHAppBarMessage, ShellExecuteExW, ShellExecuteW, ABM_GETSTATE, ABM_NEW, ABM_REMOVE,
     ABM_SETSTATE, APPBARDATA, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, GWL_EXSTYLE, GW_OWNER,
-    SC_TASKLIST, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, FindWindowExW, FindWindowW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, ShowWindowAsync, GWL_EXSTYLE,
+    GW_OWNER, SC_TASKLIST, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNA, SW_SHOWNORMAL, WM_CLOSE,
     WM_SYSCOMMAND, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 
 use crate::modules::taskbar::{
-    is_app_window, link_program, AppEntry, AppWindow, Pin, MAX_APPS, MAX_DOCK, MAX_WINDOWS,
+    is_app_window, link_program, AppEntry, AppWindow, Flyout, Pin, MAX_APPS, MAX_DOCK, MAX_WINDOWS,
 };
 
 fn taskbar() -> HWND {
@@ -454,7 +457,7 @@ pub fn bring_to_front(hwnd: isize) -> bool {
     }
 }
 
-/// Opens Start the way the Windows key does, without injecting input.
+/// Opens Start the way the Windows key does, without injecting input, or closes the open one.
 pub fn open_start() {
     // SAFETY: posts a system command to the shell's taskbar window.
     unsafe {
@@ -501,12 +504,71 @@ pub fn shell_open_quiet(target: &str) -> bool {
 }
 
 /// Quick settings (Wi-Fi, volume, Bluetooth) through its shell URI.
-pub const QUICK_SETTINGS_URI: &str = "ms-actioncenter:controlcenter/&showFooter=true";
+const QUICK_SETTINGS_URI: &str = "ms-actioncenter:controlcenter/&showFooter=true";
 
 /// Windows' search, as its own shell folder.
 pub const SEARCH_TARGET: &str = "shell:::{2559a1f8-21d7-11d4-bdaf-00c04f60b9f0}";
 /// Notifications and the calendar (what a click on the Windows clock opens).
-pub const NOTIFICATIONS_URI: &str = "ms-actioncenter:";
+const NOTIFICATIONS_URI: &str = "ms-actioncenter:";
+
+/// The window of a panel that is open. It may be without the focus: quick settings is, when
+/// Windows keeps another window in front. T2: reads another process' name.
+fn open_flyout(which: Flyout) -> Option<isize> {
+    let class = HSTRING::from(which.class());
+    let mut after = None;
+    // Every Store app that runs has a window of the notifications' class.
+    for _ in 0..256 {
+        let mut pid = 0u32;
+        let mut cloaked = 0u32;
+        let mut r = RECT::default();
+        let mut m = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a lookup by a class name after a window found the same way, and queries on that
+        // window into locals of the advertised sizes; one that is gone fails them.
+        let shows = unsafe {
+            let h = FindWindowExW(None, after, &class, PCWSTR::null()).ok()?;
+            after = Some(h);
+            let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            IsWindowVisible(h).as_bool()
+                && cloaked == 0
+                && GetWindowRect(h, &mut r).is_ok()
+                && GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m).as_bool()
+        };
+        let monitor = m.rcMonitor.bottom - m.rcMonitor.top;
+        if shows
+            && which.is(
+                &process_stem(pid).unwrap_or_default(),
+                r.bottom - r.top,
+                monitor,
+            )
+        {
+            return after.map(|h| h.0 as isize);
+        }
+    }
+    None
+}
+
+/// Opens quick settings or the notifications, or closes the open one: their address only ever
+/// opens them, and a click on the dock (which never takes the focus) does not close them. T2.
+pub fn toggle_flyout(which: Flyout) {
+    let open = open_flyout(which);
+    match open {
+        Some(hwnd) => close_window(hwnd),
+        None => {
+            shell_open(match which {
+                Flyout::Quick => QUICK_SETTINGS_URI,
+                Flyout::Notifications => NOTIFICATIONS_URI,
+            });
+        }
+    }
+    crate::log!(
+        "taskbar: {which:?} {}",
+        if open.is_some() { "closed" } else { "opened" }
+    );
+}
 
 /// Focuses the first visible app window owned by `pid` or one of its ancestors (a terminal
 /// hosting the agent). T2; the click on the island was the last input, so the foreground may

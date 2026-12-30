@@ -11,8 +11,8 @@ use windows::UI::Composition::CompositionDrawingSurface;
 use crate::log;
 use crate::modules::game::classify::{classify, Fullscreen};
 use crate::modules::taskbar::{
-    click, dock_apps, holds_dock, merge_pins, needs_room, tray_class, DockAct, Icon, TaskbarEvent,
-    Trigger, MAX_DOCK,
+    click, dock_apps, holds_dock, merge_pins, needs_room, tray_class, DockAct, Flyout, Icon,
+    TaskbarEvent, Trigger, MAX_DOCK,
 };
 use crate::platform::appbar::DockEdge;
 use crate::platform::fullscreen::{FrontWatch, Snapshot};
@@ -362,8 +362,9 @@ impl App {
                 self.dock_list();
                 self.dock_ask_icons();
                 self.draw_dock();
-                // The foreground hook leaves out what Pilox itself brought to the front.
                 self.dock_foreground();
+                // The foreground hook does not tell of a window that came without the focus.
+                self.on_desktop_timer();
             }
             TaskbarEvent::NoPopup => self.dock_lend_tray(),
             TaskbarEvent::LoanRefused => {
@@ -894,11 +895,14 @@ impl App {
         let open = |s: &str| {
             worker.send(Job::P8(P8Job::Open(s.to_owned())));
         };
+        let flyout = |f: Flyout| {
+            worker.send(Job::P8(P8Job::DockFlyout(f)));
+        };
         match t {
             DockTarget::Start => appbar::open_start(),
             DockTarget::Search => open(appbar::SEARCH_TARGET),
-            DockTarget::Quick => open(appbar::QUICK_SETTINGS_URI),
-            DockTarget::Clock => open(appbar::NOTIFICATIONS_URI),
+            DockTarget::Quick => flyout(Flyout::Quick),
+            DockTarget::Clock => flyout(Flyout::Notifications),
             DockTarget::Tray => {
                 if let Some(at) = self.dock_over(t) {
                     self.dock_name(None);

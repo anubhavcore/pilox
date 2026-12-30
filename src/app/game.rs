@@ -28,6 +28,11 @@ pub(super) const TIMER_SETTLE: usize = 16;
 /// Measured: the shell still reported "busy" (a full-screen application) 2 ms after the snip
 /// overlay closed, so the maximised window behind it was taken for a game.
 const SETTLE_MS: u32 = 600;
+/// One-shot: look at the desktop again once "show desktop" is over.
+pub(super) const TIMER_DESKTOP: usize = 53;
+/// The windows are put away, and explorer raises or drops its desktop window, only after the
+/// foreground event, and nothing tells when that is done.
+const DESKTOP_MS: u32 = 500;
 
 #[derive(Default)]
 pub(super) struct GameState {
@@ -51,8 +56,9 @@ pub(super) struct GameState {
     /// The game mode before the last switch to Off (the phone's Game-Gate chip brings it back).
     last_on: Option<GameSetting>,
     pid: u32,
-    /// The shell's desktop is the foreground ("show desktop", Win+D). The current state, re-read
-    /// on every foreground change; the layer is re-stacked from it every time (no latch).
+    /// The shell's desktop is the foreground and no app's window lies over the widgets ("show
+    /// desktop", Win+D). The current state, re-read on every foreground change; the layer is
+    /// re-stacked from it every time (no latch).
     pub desktop_front: bool,
     /// A session runs on T2 (asked for; FPS is in the samples).
     pub fps_on: bool,
@@ -131,22 +137,10 @@ impl App {
         // with no WinEvent of its own, so a layer raised to HWND_TOP is covered again. While the
         // desktop is in front the layer sits in the topmost band (under the island); any other
         // foreground puts it back directly above the shell's desktop host.
-        let desktop = snap.is_some_and(|s| s.desktop);
-        let changed = restack && desktop != self.game.desktop_front;
         if restack {
-            self.game.desktop_front = desktop;
-        }
-        if restack && self.widgets.is_some() {
-            self.restack_layer();
-            if changed {
-                log!(
-                    "widgets: layer {}",
-                    if desktop {
-                        "over the desktop"
-                    } else {
-                        "above the desktop host"
-                    }
-                );
+            let desktop = snap.is_some_and(|s| s.desktop);
+            if self.desktop_look(desktop) || desktop && self.widgets.is_some() {
+                window::set_timer(&self.proxy, TIMER_DESKTOP, DESKTOP_MS);
             }
         }
         if self.game.settling {
@@ -278,6 +272,36 @@ impl App {
     pub(super) fn settle_foreground(&mut self) {
         self.game.settling = true;
         window::set_timer(&self.proxy, TIMER_SETTLE, SETTLE_MS);
+    }
+
+    /// Puts the widget layer where it belongs. `desktop`: the shell's desktop is in front. A click
+    /// on the wallpaper beside a window brings it there too, and then the layer has to stay under
+    /// that window. True when the layer went from one place to the other.
+    fn desktop_look(&mut self, desktop: bool) -> bool {
+        if self.widgets.is_none() {
+            self.game.desktop_front = desktop;
+            return false;
+        }
+        let bare = desktop && !window::app_over_desktop(&self.widget_area);
+        let changed = bare != self.game.desktop_front;
+        self.game.desktop_front = bare;
+        self.restack_layer();
+        if changed {
+            log!(
+                "widgets: layer {}",
+                if bare {
+                    "over the desktop"
+                } else {
+                    "above the desktop host"
+                }
+            );
+        }
+        changed
+    }
+
+    pub(super) fn on_desktop_timer(&mut self) {
+        window::kill_timer(&self.proxy, TIMER_DESKTOP);
+        self.desktop_look(fullscreen::snapshot().is_some_and(|s| s.desktop));
     }
 
     pub(super) fn on_settle_timer(&mut self) {
